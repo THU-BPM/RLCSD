@@ -23,6 +23,10 @@ PPO_RAY_RUNTIME_ENV = {
         "NCCL_DEBUG": "WARN",
         "VLLM_LOGGING_LEVEL": "WARN",
         "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "true",
+        # vLLM 0.10 treats an engine built off the main thread (veRL's async server runs in a
+        # Ray actor thread) as opt-in: unset, it silently picks V0 and AsyncLLM then refuses
+        # to start. Opt in explicitly, as main_generation_server.py does.
+        "VLLM_USE_V1": "1",
         "CUDA_DEVICE_MAX_CONNECTIONS": "1",
         # TODO: disable compile cache due to cache corruption issue
         # https://github.com/vllm-project/vllm/issues/31199

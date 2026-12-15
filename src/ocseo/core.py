@@ -19,6 +19,7 @@ import torch
 SCORES = {"p0", "kl", "random", "none"}
 ACTUATORS = {"plain", "da", "da_hybrid", "global"}
 DIRECTIONS = {"soft", "hard", "deadzone"}
+DIRECTION_CONTROLS = {"none", "flip", "shuffle"}
 
 
 def _xlogy_from_logs(prob: torch.Tensor, logp: torch.Tensor) -> torch.Tensor:
@@ -127,6 +128,29 @@ def direction(alignment: torch.Tensor, mode: str, tau: float, deadzone: float) -
     else:
         raise ValueError(f"unknown direction mode {mode!r}; expected one of {sorted(DIRECTIONS)}")
     return d.detach()
+
+
+@torch.no_grad()
+def control_direction(d: torch.Tensor, selected: torch.Tensor, control: str, generator: torch.Generator) -> torch.Tensor:
+    """Falsification controls for the direction (does the SIGN of C carry information?).
+
+    none    : d unchanged
+    flip    : -d (sharpest test: should hurt if the sign is informative)
+    shuffle : keep |d| at every selected position, randomly permute the signs among
+              the selected positions of the batch (same sign counts, same strength)
+    """
+    if control == "none":
+        return d
+    if control == "flip":
+        return -d
+    if control == "shuffle":
+        out = d.clone()
+        sel = selected.bool()
+        signs = torch.sign(d[sel])
+        perm = torch.randperm(signs.numel(), generator=generator).to(signs.device)
+        out[sel] = d[sel].abs() * signs[perm]
+        return out
+    raise ValueError(f"unknown direction control {control!r}; expected one of {sorted(DIRECTION_CONTROLS)}")
 
 
 @torch.no_grad()

@@ -41,8 +41,10 @@ _COMMON = {
     "rollout_is": "token",
     "rollout_is_threshold": 2.0,
     "temperature": 1.0,
-    "top_p": 0.95,
-    "top_k_sampling": 20,
+    # Untruncated training sampling: p_t, H_t and C_t are full-softmax quantities, so the
+    # rollout law must be the full softmax too (RL-expert review). Eval keeps 0.95 / 20.
+    "top_p": 1.0,
+    "top_k_sampling": -1,
     "val_do_sample": True,
     "val_n": 12,
     "val_temperature": 0.6,
@@ -100,19 +102,25 @@ _STRENGTH = {"ocseo_lambda": 0.01, "ocseo_alpha": 0.01, "ocseo_beta": 0.01}
 _KNOBS = {"ocseo_tau": 0.05, "ocseo_deadzone": 0.01, "ocseo_score_chunk": 256, "ocseo_score_micro_batch_size": 1}
 _ZERO = {"ocseo_lambda": 0.0, "ocseo_alpha": 0.0, "ocseo_beta": 0.0}
 
-# arm -> (score, actuator, direction, teacher, strength)
+# arm -> (score, actuator, direction, teacher, strength, direction control)
 ARMS = {
-    "grpo": ("none", "global", "soft", "rollout", _ZERO),  # zero-strength gate == GRPO baseline
-    "global_entropy": ("none", "global", "soft", "rollout", _STRENGTH),
-    "p0": ("p0", "plain", "soft", "rollout", _STRENGTH),
-    "random": ("random", "plain", "soft", "rollout", _STRENGTH),
-    "kl": ("kl", "plain", "soft", "rollout", _STRENGTH),
-    "da_all": ("none", "da", "soft", "rollout", _STRENGTH),
-    "da_masked": ("p0", "da", "soft", "rollout", _STRENGTH),
-    "da_masked_hard": ("p0", "da", "hard", "rollout", _STRENGTH),
-    "da_masked_deadzone": ("p0", "da", "deadzone", "rollout", _STRENGTH),
-    "da_masked_fixed_teacher": ("p0", "da", "soft", "fixed", _STRENGTH),
+    "grpo": ("none", "global", "soft", "rollout", _ZERO, "none"),  # zero-strength gate == GRPO baseline
+    "global_entropy": ("none", "global", "soft", "rollout", _STRENGTH, "none"),
+    "p0": ("p0", "plain", "soft", "rollout", _STRENGTH, "none"),
+    "random": ("random", "plain", "soft", "rollout", _STRENGTH, "none"),
+    "kl": ("kl", "plain", "soft", "rollout", _STRENGTH, "none"),
+    "da_all": ("none", "da", "soft", "rollout", _STRENGTH, "none"),
+    "da_masked": ("p0", "da", "soft", "rollout", _STRENGTH, "none"),
+    "da_masked_hard": ("p0", "da", "hard", "rollout", _STRENGTH, "none"),
+    "da_masked_deadzone": ("p0", "da", "deadzone", "rollout", _STRENGTH, "none"),
+    "da_masked_fixed_teacher": ("p0", "da", "soft", "fixed", _STRENGTH, "none"),
+    # P0 -> da_hybrid isolates the direction rule on I (same beta term on N as P0).
+    "da_hybrid": ("p0", "da_hybrid", "soft", "rollout", _STRENGTH, "none"),
+    # Falsification of RQ1: does the SIGN of C carry information?
+    "da_masked_flip": ("p0", "da", "soft", "rollout", _STRENGTH, "flip"),
+    "da_masked_signshuffle": ("p0", "da", "soft", "rollout", _STRENGTH, "shuffle"),
 }
+LAMBDA_GRID = {"1e-3": 0.001, "3e-3": 0.003, "1e-2": 0.01}
 
 # Same-context published baseline for the primary suite (RLCSD paper Table 8 values).
 RLCSD_KEYS = {
@@ -136,14 +144,33 @@ SUITES = {
 }
 
 
+def _arm_cfg(prefix, base, out_root, arm, strength, name_suffix=""):
+    score, actuator, direction, teacher, _, control = ARMS[arm]
+    # DA arms: frozen per-batch tau = median|C| (fixed 0.05 would leave d ≈ 0 when |C| ~ 1e-3).
+    tau_mode = "batch_median" if actuator in ("da", "da_hybrid") else "fixed"
+    return {"method": "ocseo", **base,
+            "ocseo_score": score, "ocseo_actuator": actuator, "ocseo_direction": direction,
+            "ocseo_direction_control": control, "ocseo_tau_mode": tau_mode,
+            "ocseo_teacher": teacher, **strength, **_KNOBS,
+            "output_dir": f"./{out_root}/{arm}{name_suffix}", "experiment_name": f"{prefix}_{arm}{name_suffix}"}
+
+
+def build_screen(prefix: str, base: dict, out_root: str) -> dict[str, dict]:
+    """1-seed screen: every strength-bearing arm at each lambda (alpha = beta = lambda)."""
+    files = {}
+    for arm, spec in ARMS.items():
+        if spec[4] is _ZERO:
+            continue
+        for tag, lam in LAMBDA_GRID.items():
+            strength = {"ocseo_lambda": lam, "ocseo_alpha": lam, "ocseo_beta": lam}
+            files[f"{prefix}_{arm}_lam{tag}"] = _arm_cfg(prefix, base, out_root, arm, strength, f"_lam{tag}")
+    return files
+
+
 def build_suite(prefix: str, base: dict, out_root: str, with_rlcsd: bool) -> dict[str, dict]:
     files = {}
-    for arm, (score, actuator, direction, teacher, strength) in ARMS.items():
-        cfg = {"method": "ocseo", **base,
-               "ocseo_score": score, "ocseo_actuator": actuator, "ocseo_direction": direction,
-               "ocseo_teacher": teacher, **strength, **_KNOBS,
-               "output_dir": f"./{out_root}/{arm}", "experiment_name": f"{prefix}_{arm}"}
-        files[f"{prefix}_{arm}"] = cfg
+    for arm, spec in ARMS.items():
+        files[f"{prefix}_{arm}"] = _arm_cfg(prefix, base, out_root, arm, spec[4])
     if with_rlcsd:
         cfg = {**base, **RLCSD_KEYS, "output_dir": f"./{out_root}/rlcsd", "experiment_name": f"{prefix}_rlcsd"}
         cfg = {"method": cfg.pop("method"), **cfg}
@@ -152,7 +179,10 @@ def build_suite(prefix: str, base: dict, out_root: str, with_rlcsd: bool) -> dic
 
 
 def build_all() -> dict[str, dict[str, dict]]:
-    return {suite: build_suite(*spec) for suite, spec in SUITES.items()}
+    out = {suite: build_suite(*spec) for suite, spec in SUITES.items()}
+    out["math_deepmath_ocseo_screen"] = build_screen(
+        "qwen3_1_7b", PRIMARY, "outputs/math_deepmath_ocseo_screen/Qwen3-1.7B")
+    return out
 
 
 _SCRIPT = """#!/usr/bin/env bash

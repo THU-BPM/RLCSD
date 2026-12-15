@@ -154,6 +154,8 @@ class PolicyLossConfig(BaseConfig):
     ocseo_score: Optional[str] = None  # p0 | kl | random | none
     ocseo_actuator: Optional[str] = None  # plain | da | da_hybrid | global
     ocseo_direction: Optional[str] = None  # soft | hard | deadzone
+    ocseo_direction_control: Optional[str] = None  # none | flip | shuffle (sign falsification)
+    ocseo_tau_mode: Optional[str] = None  # fixed | batch_median
     ocseo_teacher: Optional[str] = None  # rollout (pi_old) | fixed (initial weights)
     ocseo_lambda: Optional[float] = None
     ocseo_alpha: Optional[float] = None

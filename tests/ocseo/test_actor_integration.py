@@ -148,3 +148,14 @@ def test_missing_teacher_inputs_raise():
     data = _batch(base, with_teacher=False)
     with pytest.raises(ValueError, match="teacher"):
         _run(_config(), copy.deepcopy(base), data)
+
+
+def test_batch_median_tau_and_shuffle_run_end_to_end():
+    base = _model()
+    data = _batch(base)
+    _, m = _run(_config(ocseo_tau_mode="batch_median", ocseo_direction_control="shuffle",
+                        ocseo_actuator="da_hybrid"), copy.deepcopy(base), data)
+    tau = m["ocseo/tau"]
+    tau = tau[0] if isinstance(tau, list) else tau
+    assert 0 < tau < 1
+    assert "ocseo/weight_mass" in m

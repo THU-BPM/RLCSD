@@ -496,7 +496,7 @@ for key in beta jsd_token_clip teacher_mode \
            opsd_ectr_alpha opsd_ectr_log_w_floor opsd_ectr_cw_tau \
            rlsd_ectr_lam \
            srpo_beta srpo_correctness_threshold \
-           ocseo_score ocseo_actuator ocseo_direction ocseo_teacher \
+           ocseo_score ocseo_actuator ocseo_direction ocseo_direction_control ocseo_tau_mode ocseo_teacher \
            ocseo_lambda ocseo_alpha ocseo_beta ocseo_tau ocseo_deadzone \
            ocseo_score_chunk ocseo_score_micro_batch_size ocseo_seed; do
     val=$(Y $key "")

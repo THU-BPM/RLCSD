@@ -246,3 +246,21 @@ def test_finite_grad_extreme_logits():
     s = token_scores(logits.detach().log_softmax(-1), logits.detach().log_softmax(-1),
                      torch.zeros(1, 1, dtype=torch.long))
     assert all(torch.isfinite(v).all() for v in s.values())
+
+
+# --------------------------------------------------------------- review fixes
+
+def test_control_direction_flip_and_shuffle():
+    from src.ocseo.core import control_direction
+
+    d = torch.tensor([[0.9, -0.2, 0.5, 0.0, -0.7, 0.3]])
+    sel = torch.tensor([[True, True, True, False, True, True]])
+    assert torch.equal(control_direction(d, sel, "none", torch.Generator()), d)
+    assert torch.equal(control_direction(d, sel, "flip", torch.Generator()), -d)
+    sh = control_direction(d, sel, "shuffle", torch.Generator().manual_seed(3))
+    assert torch.equal(sh.abs(), d.abs())  # magnitudes kept in place
+    assert (sh[sel] > 0).sum() == (d[sel] > 0).sum()  # sign multiset kept
+    assert sh[0, 3] == 0  # unselected untouched
+    import pytest as _pt
+    with _pt.raises(ValueError):
+        control_direction(d, sel, "bogus", torch.Generator())

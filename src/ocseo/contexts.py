@@ -34,3 +34,20 @@ def assign_sibling_sources(uids, rewards, rng: random.Random) -> list[int | None
             if pool:
                 out[i] = rng.choice(pool)
     return out
+
+
+def teacher_truncated(prompt_token_lens, response_token_lens, budget: int) -> list[bool]:
+    """True where the teacher prompt does not fit in ``budget - response length``.
+
+    The repo's teacher packer keeps the prompt TAIL when it overflows, which drops
+    the chat header and problem statement; such rollouts must abstain.
+    """
+    return [p > max(int(budget) - r, 0) for p, r in zip(prompt_token_lens, response_token_lens)]
+
+
+def sibling_context_triples(problems, answers, responses_text, sources):
+    """(problem, GT answer, sibling solution text) per rollout, or None when abstaining.
+
+    The answer is the problem's real ground truth: a correct sibling reached it.
+    """
+    return [None if s is None else (problems[s], answers[s], responses_text[s]) for s in sources]

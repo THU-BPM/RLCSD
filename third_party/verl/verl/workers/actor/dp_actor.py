@@ -1189,10 +1189,8 @@ class DataParallelPPOActor(BasePPOActor):
 
         targets = build_frozen_targets(scores, response_mask, rewards, teacher_available, st, gen)
         data.batch["ocseo_weight"] = targets["ocseo_weight"]
-        if st.actuator == "global":
-            data.batch["ocseo_aux_mask"] = response_mask.bool()
-        else:
-            data.batch["ocseo_aux_mask"] = response_mask.bool() & (rewards > 0).view(-1, 1)
+        # Denominator set of <.>_+: successful valid tokens (all valid tokens for global).
+        data.batch["ocseo_aux_mask"] = targets["ocseo_aux_mask"]
         metrics = ocseo_metrics(targets, response_mask, rewards,
                                 old_log_probs=data.batch["old_log_probs"], old_lp_check=old_lp_check)
         metrics["ocseo/score_time_s"] = time.time() - t0

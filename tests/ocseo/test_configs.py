@@ -24,7 +24,11 @@ EXPECTED_ARMS = {
     "da_masked_hard": ("p0", "da", "hard", "rollout", True),
     "da_masked_deadzone": ("p0", "da", "deadzone", "rollout", True),
     "da_masked_fixed_teacher": ("p0", "da", "soft", "fixed", True),
+    "da_hybrid": ("p0", "da_hybrid", "soft", "rollout", True),
+    "da_masked_flip": ("p0", "da", "soft", "rollout", True),
+    "da_masked_signshuffle": ("p0", "da", "soft", "rollout", True),
 }
+CONTROLS = {"da_masked_flip": "flip", "da_masked_signshuffle": "shuffle"}
 
 
 def _load(dirname):
@@ -44,6 +48,9 @@ def _check_suite(dirname, prefix, extra_arms=()):
         assert (c["ocseo_score"], c["ocseo_actuator"], c["ocseo_direction"], c["ocseo_teacher"]) == (
             score, act, direc, teacher), arm
         assert _strength(c) == strong, arm
+        assert c.get("ocseo_direction_control", "none") == CONTROLS.get(arm, "none"), arm
+        if act in ("da", "da_hybrid"):
+            assert c["ocseo_tau_mode"] == "batch_median", arm
     base = None
     for name, c in cfgs.items():
         b = {k: v for k, v in c.items() if k not in ARM_KEYS and not k.startswith(("ocseo_", "rlcsd_"))}
@@ -65,6 +72,9 @@ def test_primary_suite():
     assert (c["group_size"], c["per_device_batch_size"], c["ppo_mini_batch_size"]) == (8, 8, 16)
     assert c["learning_rate"] == 1e-6 and c["kl_loss_coef"] == 0.001
     assert c["use_legacy_worker_impl"] == "enable"
+    # untruncated training sampling so full-vocab entropy/C match the behaviour policy
+    assert (c["top_p"], c["top_k_sampling"]) == (1.0, -1)
+    assert (c["val_top_p"], c["val_top_k"]) == (0.95, 20)
     assert cfgs["qwen3_1_7b_rlcsd"]["method"] == "rlcsd"
 
 
@@ -101,3 +111,13 @@ def test_launcher_accepts_ocseo():
     for key in ("ocseo_score", "ocseo_actuator", "ocseo_lambda", "ocseo_tau", "ocseo_teacher"):
         assert key in text
     assert "NUM_DP=$((N_GPUS_PER_NODE / TP))" in text
+
+
+def test_lambda_screen_suite():
+    cfgs = _load("math_deepmath_ocseo_screen")
+    strong = [a for a, v in EXPECTED_ARMS.items() if v[4]]
+    expected = {f"qwen3_1_7b_{a}_lam{tag}" for a in strong for tag in ("1e-3", "3e-3", "1e-2")}
+    assert set(cfgs) == expected
+    c = cfgs["qwen3_1_7b_p0_lam3e-3"]
+    assert c["ocseo_lambda"] == c["ocseo_alpha"] == c["ocseo_beta"] == 0.003
+    assert c["max_completion_length"] == 8192

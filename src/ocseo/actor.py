@@ -17,9 +17,11 @@ import torch
 
 from .core import (
     ACTUATORS,
+    DIRECTION_CONTROLS,
     DIRECTIONS,
     SCORES,
     aux_weights,
+    control_direction,
     direction,
     mean_mask,
     random_matched_mask,
@@ -27,11 +29,14 @@ from .core import (
 )
 
 TEACHERS = {"rollout", "fixed"}
+TAU_MODES = {"fixed", "batch_median"}
 
 _DEFAULTS = {
     "ocseo_score": "p0",
     "ocseo_actuator": "da",
     "ocseo_direction": "soft",
+    "ocseo_direction_control": "none",
+    "ocseo_tau_mode": "fixed",
     "ocseo_teacher": "rollout",
     "ocseo_lambda": 0.01,
     "ocseo_alpha": 0.01,
@@ -59,6 +64,8 @@ class OcseoSettings:
     score: str
     actuator: str
     direction: str
+    direction_control: str
+    tau_mode: str
     teacher: str
     lam: float
     alpha: float
@@ -75,6 +82,8 @@ class OcseoSettings:
             score=str(_get(cfg, "ocseo_score")),
             actuator=str(_get(cfg, "ocseo_actuator")),
             direction=str(_get(cfg, "ocseo_direction")),
+            direction_control=str(_get(cfg, "ocseo_direction_control")),
+            tau_mode=str(_get(cfg, "ocseo_tau_mode")),
             teacher=str(_get(cfg, "ocseo_teacher")),
             lam=float(_get(cfg, "ocseo_lambda")),
             alpha=float(_get(cfg, "ocseo_alpha")),
@@ -90,6 +99,8 @@ class OcseoSettings:
             ("ocseo_actuator", s.actuator, ACTUATORS),
             ("ocseo_direction", s.direction, DIRECTIONS),
             ("ocseo_teacher", s.teacher, TEACHERS),
+            ("ocseo_direction_control", s.direction_control, DIRECTION_CONTROLS),
+            ("ocseo_tau_mode", s.tau_mode, TAU_MODES),
         ):
             if value not in allowed:
                 raise ValueError(f"{name}={value!r}; expected one of {sorted(allowed)}")
@@ -129,6 +140,8 @@ def build_frozen_targets(scores, response_mask, rewards, teacher_available, sett
             "ocseo_score_valid": torch.zeros_like(mask),
             "ocseo_alignment": zeros.clone(),
             "ocseo_direction": zeros.clone(),
+            "ocseo_aux_mask": mask.clone(),
+            "ocseo_tau": torch.tensor(float(settings.tau)),
         }
 
     if scores is None:
@@ -145,9 +158,15 @@ def build_frozen_targets(scores, response_mask, rewards, teacher_available, sett
     else:  # "none": everywhere
         selected = valid.clone()
 
+    if settings.tau_mode == "batch_median" and valid.any():
+        # Frozen per-batch scale: tanh(C / median|C|) puts the typical token at d ≈ ±0.76.
+        tau = align[valid].abs().median().clamp_min(1e-12)
+    else:
+        tau = torch.tensor(float(settings.tau))
     if settings.actuator in ("da", "da_hybrid"):
         d = direction(torch.where(valid, align, torch.full_like(align, float("nan"))),
-                      settings.direction, settings.tau, settings.deadzone).float()
+                      settings.direction, float(tau), settings.deadzone).float()
+        d = control_direction(d, selected & valid, settings.direction_control, generator)
     else:
         d = zeros.clone()
     w = aux_weights(settings.actuator, selected, d, valid, success, mask,
@@ -158,6 +177,8 @@ def build_frozen_targets(scores, response_mask, rewards, teacher_available, sett
         "ocseo_score_valid": valid,
         "ocseo_alignment": torch.where(valid, align, zeros),
         "ocseo_direction": d,
+        "ocseo_aux_mask": success,
+        "ocseo_tau": tau.detach().float().cpu(),
     }
 
 
@@ -195,6 +216,9 @@ def ocseo_metrics(targets, response_mask, rewards, old_log_probs=None, old_lp_ch
         "ocseo/dir_pos_frac": _frac(((d > 0) & selected).sum(), selected.sum()),
         "ocseo/dir_neg_frac": _frac(((d < 0) & selected).sum(), selected.sum()),
         "ocseo/weight_abs_mean": float(targets["ocseo_weight"][mask].abs().mean()) if mask.any() else 0.0,
+        # Effective entropy-gradient mass sum|w| / N (compare arms' strengths).
+        "ocseo/weight_mass": _frac(targets["ocseo_weight"].abs().sum(), targets["ocseo_aux_mask"].sum()),
+        "ocseo/tau": float(targets["ocseo_tau"]),
     }
     if old_log_probs is not None and old_lp_check is not None:
         diff = (old_lp_check.float() - old_log_probs.float().to(old_lp_check.device)).abs()

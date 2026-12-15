@@ -144,3 +144,40 @@ def test_metrics_finite_when_nothing_scored():
     out = build_frozen_targets(_scores(2, 3), mask, rewards, None, st, torch.Generator().manual_seed(0))
     m = ocseo_metrics(out, mask, rewards)
     assert all(math.isfinite(v) for v in m.values())
+
+
+def test_batch_median_tau():
+    B, T = 2, 6
+    sc = _scores(B, T)
+    mask = torch.ones(B, T)
+    rewards = torch.ones(B)
+    avail = torch.ones(B, dtype=torch.bool)
+    st = OcseoSettings.from_config({"ocseo_tau_mode": "batch_median", "ocseo_score": "none", "ocseo_lambda": 1.0})
+    out = build_frozen_targets(sc, mask, rewards, avail, st, torch.Generator().manual_seed(0))
+    tau = sc["alignment"].abs().median()
+    assert out["ocseo_tau"].item() == pytest.approx(tau.item(), rel=1e-6)
+    assert torch.allclose(out["ocseo_direction"], torch.tanh(sc["alignment"] / tau), atol=1e-6)
+    with pytest.raises(ValueError):
+        OcseoSettings.from_config({"ocseo_tau_mode": "bogus"})
+
+
+def test_direction_control_flip_negates_weights():
+    B, T = 1, 8
+    sc = _scores(B, T)
+    mask, rewards, avail = torch.ones(B, T), torch.ones(B), torch.ones(B, dtype=torch.bool)
+    base = build_frozen_targets(sc, mask, rewards, avail, OcseoSettings.from_config({}), torch.Generator())
+    flip = build_frozen_targets(sc, mask, rewards, avail,
+                                OcseoSettings.from_config({"ocseo_direction_control": "flip"}), torch.Generator())
+    assert torch.allclose(flip["ocseo_weight"], -base["ocseo_weight"])
+
+
+def test_weight_mass_metric():
+    B, T = 2, 4
+    sc = _scores(B, T)
+    mask, rewards, avail = torch.ones(B, T), torch.tensor([1.0, 0.0]), torch.ones(B, dtype=torch.bool)
+    out = build_frozen_targets(sc, mask, rewards, avail, OcseoSettings.from_config({"ocseo_actuator": "plain"}),
+                               torch.Generator())
+    m = ocseo_metrics(out, mask, rewards)
+    # plain: every score-valid success token carries |w| = 0.01; N = success tokens = 4
+    assert m["ocseo/weight_mass"] == pytest.approx(0.01)
+    assert "ocseo/tau" in m

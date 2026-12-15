@@ -16,8 +16,8 @@ logging_steps: 5
 rollout_is: token
 rollout_is_threshold: 2.0
 temperature: 1.0
-top_p: 0.95
-top_k_sampling: 20
+top_p: 1.0
+top_k_sampling: -1
 val_do_sample: true
 val_n: 12
 val_temperature: 0.6
@@ -50,6 +50,8 @@ project_name: ocseo-qwen3_1_7b-math_deepmath
 ocseo_score: none
 ocseo_actuator: global
 ocseo_direction: soft
+ocseo_direction_control: none
+ocseo_tau_mode: fixed
 ocseo_teacher: rollout
 ocseo_lambda: 0.01
 ocseo_alpha: 0.01

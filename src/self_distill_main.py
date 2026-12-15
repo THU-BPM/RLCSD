@@ -33,7 +33,7 @@ from src.opsd_format import (
     extract_boxed_answer,
     normalize_privileged_text_mode,
     strip_legacy_math_prompt)
-from src.ocseo.contexts import assign_sibling_sources, context_mode
+from src.ocseo.contexts import assign_sibling_sources, context_mode, sibling_context_triples, teacher_truncated
 from verl.protocol import DataProto
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 from verl.trainer.ppo.metric_utils import compute_data_metrics
@@ -1167,9 +1167,14 @@ def _compute_teacher_log_probs(self, batch: DataProto) -> DataProto | None:
         teacher_prompts=teacher_prompts,
         responses=responses,
         prefix="teacher")
-    if loss_mode in ("srpo", "ocseo"):
-        # solution_answer mode guarantees a non-empty GT solution for every rollout.
+    if loss_mode == "srpo":
         teacher_batch.batch["teacher_available"] = torch.ones(batch_size, dtype=torch.bool)
+    if loss_mode == "ocseo":
+        # solution_answer guarantees a GT solution; a truncated teacher prompt has lost
+        # its head (chat header + problem), so that rollout abstains.
+        truncated = np.asarray(teacher_prompt_truncated, dtype=np.float32) > 0
+        teacher_batch.batch["teacher_available"] = torch.from_numpy(~truncated)
+        self._rlcsd_step_metrics["ocseo_ctx/teacher_truncated_frac"] = float(truncated.mean()) if batch_size else 0.0
     return teacher_batch
 
 
@@ -1186,7 +1191,7 @@ def _compute_ocseo_self_rollout_inputs(self, batch: DataProto) -> DataProto | No
     uid_values = batch.non_tensor_batch.get("uid")
     if uid_values is None:
         raise ValueError("ocseo with privileged_text_source=self_rollout requires uid rollout groups.")
-    problems, _, _ = self._extract_problems_answers_solutions(batch)
+    problems, ground_truths, _ = self._extract_problems_answers_solutions(batch)
     responses = batch.batch["responses"]
     responses_text = self.tokenizer.batch_decode(responses, skip_special_tokens=True)
     reward_tensor = (
@@ -1195,11 +1200,12 @@ def _compute_ocseo_self_rollout_inputs(self, batch: DataProto) -> DataProto | No
     rewards = (reward_tensor.sum(dim=-1) if reward_tensor.dim() > 1 else reward_tensor).detach().cpu().tolist()
     uids = [str(u) for u in uid_values.tolist()]
     sources = assign_sibling_sources(uids, rewards, random)
+    triples = sibling_context_triples(problems, ground_truths, responses_text, sources)
 
     cache = {}
     teacher_prompts = []
     for idx, src_idx in enumerate(sources):
-        if src_idx is None:
+        if triples[idx] is None:
             context = _materialize_teacher_context(
                 self,
                 problem=problems[idx],
@@ -1209,21 +1215,23 @@ def _compute_ocseo_self_rollout_inputs(self, batch: DataProto) -> DataProto | No
             teacher_prompts.append(context["prompt"])
             continue
         if src_idx not in cache:
+            problem, answer, solution = triples[idx]
             payload = _build_teacher_context_payloads(
-                self,
-                problems=[problems[src_idx]],
-                ground_truths=["successful rollout"],
-                solutions=[responses_text[src_idx]],
-            )
+                self, problems=[problem], ground_truths=[answer], solutions=[solution])
             cache[src_idx] = payload["teacher_prompts"][0]
         teacher_prompts.append(cache[src_idx])
 
-    available = np.asarray([s is not None for s in sources], dtype=bool)
+    pad_id = self.tokenizer.pad_token_id or 0
+    prompt_lens = [len(self.tokenizer.encode(p, add_special_tokens=False)) for p in teacher_prompts]
+    response_lens = [int((responses[i] != pad_id).sum()) for i in range(batch_size)]
+    truncated = np.asarray(teacher_truncated(prompt_lens, response_lens, _teacher_total_token_budget(self)), dtype=bool)
+    available = np.asarray([s is not None for s in sources], dtype=bool) & ~truncated
     groups = {}
     for idx, uid in enumerate(uids):
         groups.setdefault(uid, []).append(idx)
     self._rlcsd_step_metrics = {
         "ocseo_ctx/available_frac": float(available.mean()) if batch_size else 0.0,
+        "ocseo_ctx/teacher_truncated_frac": float(truncated.mean()) if batch_size else 0.0,
         "ocseo_ctx/success_available_frac": float(
             available[[i for i in range(batch_size) if rewards[i] > 0]].mean()
         ) if any(r > 0 for r in rewards) else 0.0,

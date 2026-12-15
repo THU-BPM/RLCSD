@@ -36,3 +36,21 @@ def test_context_mode():
     assert context_mode("global", "gt_cot") == "none"
     assert context_mode("da", "gt_cot") == "gt_cot"
     assert context_mode("plain", "self_rollout") == "self_rollout"
+
+
+def test_teacher_truncated_flags():
+    from src.ocseo.contexts import teacher_truncated
+
+    # budget 10: prompt may use 10 - response tokens
+    assert teacher_truncated([4, 7, 3], [6, 6, 7], 10) == [False, True, False]
+    assert teacher_truncated([1], [12], 10) == [True]
+
+
+def test_sibling_context_uses_real_answer():
+    from src.ocseo.contexts import sibling_context_triples
+
+    triples = sibling_context_triples(["P"] * 3, ["42"] * 3, ["r0", "r1", "r2"], [1, None, 0])
+    assert triples[0] == ("P", "42", "r1")
+    assert triples[1] is None
+    assert triples[2] == ("P", "42", "r0")
+    assert all(t is None or t[1] != "successful rollout" for t in triples)

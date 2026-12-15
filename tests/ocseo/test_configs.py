@@ -1,0 +1,103 @@
+"""Arm configs: identical base settings, exact arm table (design §5.4 + RL-expert setup)."""
+
+import importlib.util
+import pathlib
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+_SPEC = importlib.util.spec_from_file_location("make_ocseo_configs", ROOT / "scripts" / "make_ocseo_configs.py")
+gen = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(gen)
+
+ARM_KEYS = {"method", "output_dir", "experiment_name", "teacher_mode", "kl_loss_coef", "correct_privileged_hint_source"}
+
+EXPECTED_ARMS = {
+    # arm: (score, actuator, direction, teacher, lambda>0)
+    "grpo": ("none", "global", "soft", "rollout", False),
+    "global_entropy": ("none", "global", "soft", "rollout", True),
+    "p0": ("p0", "plain", "soft", "rollout", True),
+    "random": ("random", "plain", "soft", "rollout", True),
+    "kl": ("kl", "plain", "soft", "rollout", True),
+    "da_all": ("none", "da", "soft", "rollout", True),
+    "da_masked": ("p0", "da", "soft", "rollout", True),
+    "da_masked_hard": ("p0", "da", "hard", "rollout", True),
+    "da_masked_deadzone": ("p0", "da", "deadzone", "rollout", True),
+    "da_masked_fixed_teacher": ("p0", "da", "soft", "fixed", True),
+}
+
+
+def _load(dirname):
+    return {p.stem: yaml.safe_load(p.read_text()) for p in sorted((ROOT / "configs" / dirname).glob("*.yaml"))}
+
+
+def _strength(c):
+    return max(c.get("ocseo_lambda", 0), c.get("ocseo_alpha", 0), c.get("ocseo_beta", 0)) > 0
+
+
+def _check_suite(dirname, prefix, extra_arms=()):
+    cfgs = _load(dirname)
+    assert set(cfgs) == {f"{prefix}_{a}" for a in list(EXPECTED_ARMS) + list(extra_arms)}
+    for arm, (score, act, direc, teacher, strong) in EXPECTED_ARMS.items():
+        c = cfgs[f"{prefix}_{arm}"]
+        assert c["method"] == "ocseo"
+        assert (c["ocseo_score"], c["ocseo_actuator"], c["ocseo_direction"], c["ocseo_teacher"]) == (
+            score, act, direc, teacher), arm
+        assert _strength(c) == strong, arm
+    base = None
+    for name, c in cfgs.items():
+        b = {k: v for k, v in c.items() if k not in ARM_KEYS and not k.startswith(("ocseo_", "rlcsd_"))}
+        if base is None:
+            base = b
+        assert b == base, name
+    return cfgs
+
+
+def test_primary_suite():
+    cfgs = _check_suite("math_deepmath_ocseo", "qwen3_1_7b", extra_arms=("rlcsd",))
+    c = cfgs["qwen3_1_7b_da_masked"]
+    assert c["model_path"] == "Qwen/Qwen3-1.7B"
+    assert c["train_dataset"] == "deepmath_filtered_level5_7"
+    assert c["val_dataset"] == "amc23,aime24,aime25,math500"
+    assert c["privileged_text_source"] == "gt_cot"
+    assert (c["max_prompt_length"], c["max_completion_length"], c["val_max_completion_length"]) == (2048, 8192, 38912)
+    assert c["student_enable_thinking"] is True and c["teacher_enable_thinking"] is True
+    assert (c["group_size"], c["per_device_batch_size"], c["ppo_mini_batch_size"]) == (8, 8, 16)
+    assert c["learning_rate"] == 1e-6 and c["kl_loss_coef"] == 0.001
+    assert c["use_legacy_worker_impl"] == "enable"
+    assert cfgs["qwen3_1_7b_rlcsd"]["method"] == "rlcsd"
+
+
+def test_secondary_suite():
+    cfgs = _check_suite("math_dapo", "qwen2_5_math_1_5b")
+    c = cfgs["qwen2_5_math_1_5b_da_masked"]
+    assert c["model_path"] == "Qwen/Qwen2.5-Math-1.5B"
+    assert c["train_dataset"] == "dapo_math_17k"
+    assert c["val_dataset"] == "math500,aime24,aime25"
+    assert c["privileged_text_source"] == "self_rollout"
+    assert (c["max_prompt_length"], c["max_completion_length"], c["val_max_completion_length"]) == (1024, 2048, 2048)
+    assert c["actor_max_token_len_per_gpu"] == 4096
+    assert c["student_enable_thinking"] is False
+
+
+def test_committed_configs_match_generator():
+    for suite, files in gen.build_all().items():
+        for name, cfg in files.items():
+            on_disk = yaml.safe_load((ROOT / "configs" / suite / f"{name}.yaml").read_text())
+            assert on_disk == cfg, f"{suite}/{name}.yaml is stale; rerun scripts/make_ocseo_configs.py"
+
+
+def test_run_scripts_exist():
+    for suite, files in gen.build_all().items():
+        for name in files:
+            script = ROOT / "scripts" / suite / f"run_{name}.sh"
+            assert script.exists(), script
+            assert f"configs/{suite}/{name}.yaml" in script.read_text()
+
+
+def test_launcher_accepts_ocseo():
+    text = (ROOT / "scripts" / "_run_verl.sh").read_text()
+    assert "|ocseo)" in text or "|ocseo|" in text
+    for key in ("ocseo_score", "ocseo_actuator", "ocseo_lambda", "ocseo_tau", "ocseo_teacher"):
+        assert key in text
+    assert "NUM_DP=$((N_GPUS_PER_NODE / TP))" in text

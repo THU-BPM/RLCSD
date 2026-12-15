@@ -1,0 +1,183 @@
+"""Generate the DA-OCSEO arm configs and run scripts.
+
+Every arm in a suite shares one base dict; only `method`, `ocseo_*` keys and a few
+method-specific keys differ (proposal §8: identical rollout temperature, max length,
+group size, base GRPO implementation and optimizer across arms).
+
+Suites
+  math_deepmath_ocseo  primary pilot (RL-expert decision): Qwen3-1.7B, thinking on,
+                       DeepMath level 5-7, GT CoT success context, 8192-token training
+                       completions; eval AMC23/AIME24/AIME25 (+MATH-500) mean@12.
+  math_dapo            secondary (proposal §8 protocol): Qwen2.5-Math-1.5B,
+                       DAPO-Math-17k, verified-sibling success context, 2048 tokens.
+
+Usage:  python scripts/make_ocseo_configs.py      (rewrites configs/ and scripts/ suites)
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# A100 indices on the target node (nvidia-smi: 0,2,3,4,5,7 are A100 80GB).
+DEFAULT_GPUS = "0,2,3,4,5,7"
+
+# Shared optimisation / sampling settings (RLCSD Table 7 values).
+_COMMON = {
+    "use_lora": False,
+    "learning_rate": 1e-6,
+    "num_epochs": 30,
+    "per_device_batch_size": 8,
+    "group_size": 8,
+    "ppo_mini_batch_size": 16,
+    "max_grad_norm": 1.0,
+    "warmup_steps": 50,
+    "weight_decay": 0.01,
+    "max_train_samples": 60000,
+    "save_steps": 50,
+    "eval_steps": 50,
+    "logging_steps": 5,
+    "rollout_is": "token",
+    "rollout_is_threshold": 2.0,
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k_sampling": 20,
+    "val_do_sample": True,
+    "val_n": 12,
+    "val_temperature": 0.6,
+    "val_top_p": 0.95,
+    "val_top_k": 20,
+    "val_batch_size": 16,
+    "privileged_text_mode": "solution_answer",
+    "vllm_gpu_memory_utilization": 0.6,
+    "vllm_tensor_parallel_size": 1,
+    "n_gpus_per_node": 6,
+    "use_legacy_worker_impl": "enable",
+    "kl_loss_coef": 0.001,
+    "epsilon": 0.2,
+    "data_dir": "./data",
+    "use_swanlab": True,
+    "val_before_train": True,
+    "seed": 1,
+}
+
+PRIMARY = {
+    **_COMMON,
+    "model_path": "Qwen/Qwen3-1.7B",
+    "max_prompt_length": 2048,
+    "max_completion_length": 8192,
+    "val_max_completion_length": 38912,
+    "actor_max_token_len_per_gpu": 40960,
+    "student_enable_thinking": True,
+    "val_enable_thinking": True,
+    "teacher_enable_thinking": True,
+    "privileged_text_source": "gt_cot",
+    "train_dataset": "deepmath_filtered_level5_7",
+    "val_dataset": "amc23,aime24,aime25,math500",
+    "project_name": "ocseo-qwen3_1_7b-math_deepmath",
+}
+
+SECONDARY = {
+    **_COMMON,
+    "model_path": "Qwen/Qwen2.5-Math-1.5B",
+    "max_prompt_length": 1024,
+    "max_completion_length": 2048,
+    "val_max_completion_length": 2048,
+    # Also the teacher's total token budget: the model's 4096 context.
+    "actor_max_token_len_per_gpu": 4096,
+    "student_enable_thinking": False,
+    "val_enable_thinking": False,
+    "teacher_enable_thinking": False,
+    "privileged_text_source": "self_rollout",
+    "train_dataset": "dapo_math_17k",
+    "val_dataset": "math500,aime24,aime25",
+    "project_name": "ocseo-qwen2_5_math_1_5b-math_dapo",
+}
+
+# Defaults from the supplement kernel; tau / lambda are to be tuned (see design §5.3).
+_STRENGTH = {"ocseo_lambda": 0.01, "ocseo_alpha": 0.01, "ocseo_beta": 0.01}
+_KNOBS = {"ocseo_tau": 0.05, "ocseo_deadzone": 0.01, "ocseo_score_chunk": 256, "ocseo_score_micro_batch_size": 1}
+_ZERO = {"ocseo_lambda": 0.0, "ocseo_alpha": 0.0, "ocseo_beta": 0.0}
+
+# arm -> (score, actuator, direction, teacher, strength)
+ARMS = {
+    "grpo": ("none", "global", "soft", "rollout", _ZERO),  # zero-strength gate == GRPO baseline
+    "global_entropy": ("none", "global", "soft", "rollout", _STRENGTH),
+    "p0": ("p0", "plain", "soft", "rollout", _STRENGTH),
+    "random": ("random", "plain", "soft", "rollout", _STRENGTH),
+    "kl": ("kl", "plain", "soft", "rollout", _STRENGTH),
+    "da_all": ("none", "da", "soft", "rollout", _STRENGTH),
+    "da_masked": ("p0", "da", "soft", "rollout", _STRENGTH),
+    "da_masked_hard": ("p0", "da", "hard", "rollout", _STRENGTH),
+    "da_masked_deadzone": ("p0", "da", "deadzone", "rollout", _STRENGTH),
+    "da_masked_fixed_teacher": ("p0", "da", "soft", "fixed", _STRENGTH),
+}
+
+# Same-context published baseline for the primary suite (RLCSD paper Table 8 values).
+RLCSD_KEYS = {
+    "method": "rlcsd",
+    "correct_privileged_hint_source": "gt_cot",
+    "kl_loss_coef": 0,
+    "teacher_mode": "fixed",
+    "rlcsd_tau": 1.3,
+    "rlcsd_beta": 1.0,
+    "rlcsd_lam": 0.5,
+    "rlcsd_delta": 0.02,
+    "rlcsd_eta": 0.5,
+    "rlcsd_residual_clip_low": -2.0,
+    "rlcsd_residual_clip_high": 2.0,
+    "rlcsd_k_max": 4,
+}
+
+SUITES = {
+    "math_deepmath_ocseo": ("qwen3_1_7b", PRIMARY, "outputs/math_deepmath_ocseo/Qwen3-1.7B", True),
+    "math_dapo": ("qwen2_5_math_1_5b", SECONDARY, "outputs/math_dapo/Qwen2.5-Math-1.5B", False),
+}
+
+
+def build_suite(prefix: str, base: dict, out_root: str, with_rlcsd: bool) -> dict[str, dict]:
+    files = {}
+    for arm, (score, actuator, direction, teacher, strength) in ARMS.items():
+        cfg = {"method": "ocseo", **base,
+               "ocseo_score": score, "ocseo_actuator": actuator, "ocseo_direction": direction,
+               "ocseo_teacher": teacher, **strength, **_KNOBS,
+               "output_dir": f"./{out_root}/{arm}", "experiment_name": f"{prefix}_{arm}"}
+        files[f"{prefix}_{arm}"] = cfg
+    if with_rlcsd:
+        cfg = {**base, **RLCSD_KEYS, "output_dir": f"./{out_root}/rlcsd", "experiment_name": f"{prefix}_rlcsd"}
+        cfg = {"method": cfg.pop("method"), **cfg}
+        files[f"{prefix}_rlcsd"] = cfg
+    return files
+
+
+def build_all() -> dict[str, dict[str, dict]]:
+    return {suite: build_suite(*spec) for suite, spec in SUITES.items()}
+
+
+_SCRIPT = """#!/usr/bin/env bash
+# Generated by scripts/make_ocseo_configs.py. Defaults to the node's A100s.
+export CUDA_VISIBLE_DEVICES="${{CUDA_VISIBLE_DEVICES:-{gpus}}}"
+bash "$(dirname "$0")/../_run_verl.sh" configs/{suite}/{name}.yaml "$@"
+"""
+
+
+def main() -> int:
+    import yaml
+
+    for suite, files in build_all().items():
+        cdir, sdir = ROOT / "configs" / suite, ROOT / "scripts" / suite
+        cdir.mkdir(parents=True, exist_ok=True)
+        sdir.mkdir(parents=True, exist_ok=True)
+        for name, cfg in files.items():
+            header = f"# Generated by scripts/make_ocseo_configs.py ({suite}). Edit the generator, not this file.\n"
+            (cdir / f"{name}.yaml").write_text(header + yaml.safe_dump(cfg, sort_keys=False))
+            script = sdir / f"run_{name}.sh"
+            script.write_text(_SCRIPT.format(gpus=DEFAULT_GPUS, suite=suite, name=name))
+            script.chmod(0o755)
+            print(f"wrote configs/{suite}/{name}.yaml, scripts/{suite}/run_{name}.sh")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

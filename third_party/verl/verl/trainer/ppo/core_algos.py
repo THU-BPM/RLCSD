@@ -1352,6 +1352,21 @@ def compute_policy_loss_vanilla(
     return pg_loss, pg_metrics
 
 
+@register_policy_loss("ocseo")  # type: ignore[arg-type]
+def compute_policy_loss_ocseo(*args, **kwargs):
+    """DA-OCSEO base loss: exactly the vanilla GRPO/PPO-clip surrogate.
+
+    The selective-entropy auxiliary is added in dp_actor.update_policy because it
+    needs the current differentiable entropy and a global (all-rank) token count.
+    Teacher kwargs are not used by the base loss.
+    """
+    # The legacy actor passes extra kwargs (global_steps, teacher tensors) that the
+    # vanilla signature does not accept.
+    for key in [k for k in kwargs if k.startswith(("teacher_", "ocseo_", "student_")) or k == "global_steps"]:
+        kwargs.pop(key)
+    return compute_policy_loss_vanilla(*args, **kwargs)
+
+
 @register_policy_loss("dppo_tv")
 def compute_policy_loss_dppo_tv(
     old_log_prob: torch.Tensor,

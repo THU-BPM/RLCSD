@@ -20,6 +20,7 @@ Single Process Actor
 from contextlib import contextmanager, nullcontext
 import logging
 import os
+import time
 
 import torch
 import torch.nn.functional as F
@@ -119,7 +120,16 @@ class DataParallelPPOActor(BasePPOActor):
             "rlsd",
             "rlsd_ectr",
             "rlcsd",
+            "ocseo",
         }
+        # DA-OCSEO: the success-context teacher is pi_old itself (the live weights,
+        # scored before any optimizer step) unless the fixed-teacher arm is selected.
+        self._ocseo = None
+        if policy_loss_mode == "ocseo":
+            from src.ocseo.actor import OcseoSettings
+
+            self._ocseo = OcseoSettings.from_config(self.config.policy_loss)
+            self._teacher_mode = "fixed" if self._ocseo.teacher == "fixed" else "ocseo_live"
         needs_teacher_shadow = self._teacher_mode in ("ema", "snapshot") or (
             self._teacher_mode == "fixed" and policy_loss_mode in self_distill_loss_modes
         )
@@ -1115,6 +1125,79 @@ class DataParallelPPOActor(BasePPOActor):
             outputs["sum_pi_squared"] = sum_pi_squared
         return outputs
 
+    @torch.no_grad()
+    def _ocseo_prepare(self, data: DataProto, temperature: float, pad_token_id: int, global_steps) -> dict:
+        """DA-OCSEO scoring pass (design §5.1 step 4; supplement §4 B-C).
+
+        Runs before any optimizer step of this update, so the actor weights are
+        exactly pi_old. For every rollout it forwards the ordinary prompt (p_t)
+        and the success-context prompt (q+_t, live weights or the fixed shadow),
+        reduces the full vocabulary to per-token scalars, and stores only the
+        detached auxiliary weights in ``data``. Full logits are freed per micro-batch.
+        """
+        from src.ocseo.actor import build_frozen_targets, ocseo_metrics
+        from src.ocseo.core import token_scores
+
+        st = self._ocseo
+        if self.use_ulysses_sp or self.use_fused_kernels:
+            raise ValueError("ocseo supports neither Ulysses sequence parallelism nor fused kernels")
+        t0 = time.time()
+        response_mask = data.batch["response_mask"]
+        rewards = data.batch["token_level_scores"].sum(-1)
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        gen = torch.Generator().manual_seed(int(st.seed) * 1_000_003 + int(global_steps or 0) * 997 + rank)
+
+        scores = None
+        teacher_available = None
+        old_lp_check = None
+        if st.needs_scores:
+            teacher_keys = ("teacher_input_ids", "teacher_attention_mask", "teacher_position_ids")
+            if not all(k in data.batch.keys() for k in teacher_keys) or "teacher_available" not in data.batch.keys():
+                raise ValueError(
+                    f"ocseo actuator {st.actuator!r} needs success-context teacher inputs and teacher_available"
+                )
+            teacher_available = data.batch["teacher_available"].bool()
+            pieces = {"p0": [], "kl": [], "alignment": [], "old_lp": []}
+            for mb in data.split(st.score_micro_batch_size):
+                mb = mb.to(get_device_id())
+                inputs = {**mb.batch, **mb.non_tensor_batch, "pad_token_id": pad_token_id}
+                student = self._forward_micro_batch(
+                    inputs, temperature=temperature, calculate_entropy=False, return_all_logps=True)
+                teacher = self._teacher_forward(
+                    {
+                        "responses": inputs["responses"],
+                        "response_mask": inputs["response_mask"],
+                        "input_ids": inputs["teacher_input_ids"],
+                        "attention_mask": inputs["teacher_attention_mask"],
+                        "position_ids": inputs["teacher_position_ids"],
+                    },
+                    temperature=temperature,
+                    calculate_entropy=False,
+                    return_all_logps=True,
+                    align_response_by_mask=True)
+                if teacher is None:
+                    raise RuntimeError("ocseo teacher forward returned no outputs")
+                sc = token_scores(student["all_log_probs"], teacher["all_log_probs"], inputs["responses"],
+                                  chunk=st.score_chunk)
+                del student, teacher
+                for k in pieces:
+                    pieces[k].append(sc[k].float().cpu())
+            scores = {k: torch.cat(v, dim=0) for k, v in pieces.items()}
+            old_lp_check = scores["old_lp"]
+            # Teacher prompts are not needed by the minibatch loop.
+            data.pop(batch_keys=list(teacher_keys))
+
+        targets = build_frozen_targets(scores, response_mask, rewards, teacher_available, st, gen)
+        data.batch["ocseo_weight"] = targets["ocseo_weight"]
+        if st.actuator == "global":
+            data.batch["ocseo_aux_mask"] = response_mask.bool()
+        else:
+            data.batch["ocseo_aux_mask"] = response_mask.bool() & (rewards > 0).view(-1, 1)
+        metrics = ocseo_metrics(targets, response_mask, rewards,
+                                old_log_probs=data.batch["old_log_probs"], old_lp_check=old_lp_check)
+        metrics["ocseo/score_time_s"] = time.time() - t0
+        return metrics
+
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto):
         # make sure we are in training mode
@@ -1143,6 +1226,12 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("teacher_log_probs")
         if "teacher_entropy" in data.batch.keys():
             select_keys.append("teacher_entropy")
+        if loss_mode == "ocseo":
+            if "token_level_scores" not in data.batch.keys():
+                raise ValueError("ocseo requires token_level_scores (binary verifier reward)")
+            select_keys.append("token_level_scores")
+            if "teacher_available" in data.batch.keys():
+                select_keys.append("teacher_available")
         if loss_mode == "srpo":
             if "token_level_scores" not in data.batch.keys():
                 raise ValueError("srpo requires token_level_scores for correctness routing")
@@ -1179,6 +1268,11 @@ class DataParallelPPOActor(BasePPOActor):
 
         data = data.select(batch_keys=select_keys, non_tensor_batch_keys=non_tensor_select_keys)
 
+        # DA-OCSEO: frozen scores from pi_old, computed before the first optimizer step.
+        ocseo_step_metrics = {}
+        if loss_mode == "ocseo":
+            ocseo_step_metrics = self._ocseo_prepare(data, temperature, pad_token_id, global_steps)
+
         # Split to make minibatch iterator for updating the actor
         # See PPO paper for details. https://arxiv.org/abs/1707.06347
         mini_batches = data.split(self.config.ppo_mini_batch_size)
@@ -1188,6 +1282,9 @@ class DataParallelPPOActor(BasePPOActor):
         metrics = {
             "actor/pg_loss": 0.0,
             "actor/kl_loss": 0.0}
+        if loss_mode == "ocseo":
+            metrics["actor/ocseo_aux_loss"] = 0.0
+            append_to_dict(metrics, ocseo_step_metrics)
         for _ in range(self.config.ppo_epochs):
             for batch_idx, mini_batch in enumerate(mini_batches):
                 mini_batch_loss_mode = loss_mode
@@ -1218,6 +1315,13 @@ class DataParallelPPOActor(BasePPOActor):
 
                 self.actor_optimizer.zero_grad()
 
+                if mini_batch_loss_mode == "ocseo":
+                    from src.ocseo.actor import aux_denominator
+
+                    # <.>_+ is a mean over the whole minibatch on all DP ranks.
+                    ocseo_den = aux_denominator(mini_batch.batch["ocseo_aux_mask"]).to(get_device_id())
+                    ocseo_dp_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+
                 for micro_batch in micro_batches:
                     micro_batch = micro_batch.to(get_device_id())
                     micro_batch_metrics = {}
@@ -1229,7 +1333,7 @@ class DataParallelPPOActor(BasePPOActor):
                     entropy_coeff = self.config.entropy_coeff
                     loss_agg_mode = self.config.loss_agg_mode
 
-                    calculate_entropy = self.config.calculate_entropy or (entropy_coeff != 0)
+                    calculate_entropy = self.config.calculate_entropy or (entropy_coeff != 0) or mini_batch_loss_mode == "ocseo"
                     loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
                     need_teacher = loss_mode in ("opsd", "opsd_ectr", "sdpo", "rlsd", "rlsd_ectr", "srpo", "rlcsd")
                     need_full_distill = need_teacher and loss_mode in ("opsd", "opsd_ectr", "sdpo", "srpo") and _sd_cfg(
@@ -1572,6 +1676,14 @@ class DataParallelPPOActor(BasePPOActor):
                         loss = policy_loss * loss_scale_factor
                     else:
                         loss = policy_loss * loss_scale_factor
+                    if loss_mode == "ocseo":
+                        from src.ocseo.core import aux_loss_sum
+
+                        # sum_t w_t * H_theta,t with CURRENT differentiable entropy and frozen
+                        # weights; / global count * dp_size because FSDP averages gradients.
+                        ocseo_aux = aux_loss_sum(entropy, model_inputs["ocseo_weight"]) / ocseo_den * ocseo_dp_size
+                        loss = loss + ocseo_aux
+                        metrics["actor/ocseo_aux_loss"] += ocseo_aux.detach().item()
                     if self.scaler is not None:
                         self.scaler.scale(loss).backward()
                     else:

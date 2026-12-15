@@ -23,7 +23,14 @@ def _dist():
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         os.environ.setdefault("MASTER_PORT", "29533")
         torch.distributed.init_process_group("gloo", rank=0, world_size=1)
+    # These tests run on CPU tensors. With flash-attn installed (the GPU env), veRL
+    # routes log-probs through flash-attn's Triton cross-entropy, which needs CUDA.
+    import verl.utils.torch_functional as tf
+
+    saved = tf.FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE
+    tf.FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE = False
     yield
+    tf.FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE = saved
 
 
 def _model(seed=0):

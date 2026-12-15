@@ -121,3 +121,21 @@ def test_lambda_screen_suite():
     c = cfgs["qwen3_1_7b_p0_lam3e-3"]
     assert c["ocseo_lambda"] == c["ocseo_alpha"] == c["ocseo_beta"] == 0.003
     assert c["max_completion_length"] == 8192
+
+
+def test_one_gpu_smoke_suite():
+    """GPU 0 only: grpo gate vs da_masked, primary setup with 1-GPU batch/logging/eval changes."""
+    cfgs = _load("math_deepmath_ocseo_1gpu_smoke")
+    assert set(cfgs) == {"qwen3_1_7b_grpo", "qwen3_1_7b_da_masked"}
+    primary = _load("math_deepmath_ocseo")
+    changed = {"n_gpus_per_node": 1, "ppo_mini_batch_size": 8, "use_swanlab": False,
+               "val_before_train": False, "eval_steps": -1, "save_steps": -1}
+    for name, c in cfgs.items():
+        for k, v in changed.items():
+            assert c[k] == v, (name, k)
+        ref = primary[name]
+        same = {k for k in ref if k not in changed and k not in ("output_dir", "project_name")}
+        assert {k: c[k] for k in same} == {k: ref[k] for k in same}, name
+        assert "1gpu_smoke" in c["output_dir"]
+    script = (ROOT / "scripts" / "math_deepmath_ocseo_1gpu_smoke" / "run_qwen3_1_7b_da_masked.sh").read_text()
+    assert 'CUDA_VISIBLE_DEVICES:-0}' in script

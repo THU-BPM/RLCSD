@@ -33,6 +33,7 @@ from src.opsd_format import (
     extract_boxed_answer,
     normalize_privileged_text_mode,
     strip_legacy_math_prompt)
+from src.ocseo.contexts import assign_sibling_sources, context_mode
 from verl.protocol import DataProto
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 from verl.trainer.ppo.metric_utils import compute_data_metrics
@@ -47,7 +48,7 @@ RLCSD_LOSS_MODES = {"rlcsd", "rlsd_ectr", "opsd_ectr"}
 RLCSD_DEFAULT_K_MAX = 4
 CORRECT_PRIVILEGED_HINT_SOURCES = {"self_rollout", "gt_cot"}
 PRIVILEGED_TEXT_SOURCES = {"self_rollout", "gt_cot"}
-DISTILL_LOSS_MODES = {"opsd", "sdpo", "rlsd", "srpo", *RLCSD_LOSS_MODES}
+DISTILL_LOSS_MODES = {"opsd", "sdpo", "rlsd", "srpo", "ocseo", *RLCSD_LOSS_MODES}
 MATH_DATA_SOURCES = {
     "dapo_math_17k",
     "openthoughts_114k_math_filtered",
@@ -58,6 +59,7 @@ MATH_DATA_SOURCES = {
     "amc23",
     "aime24",
     "aime25",
+    "math500",
 }
 
 
@@ -1106,6 +1108,15 @@ def _compute_teacher_log_probs(self, batch: DataProto) -> DataProto | None:
     privileged_text_source = _normalize_privileged_text_source(
         _custom_cfg_get(self, "privileged_text_source", "gt_cot")
     )
+    if loss_mode == "ocseo":
+        # DA-OCSEO q+ context. gt_cot falls through to the shared GT path below,
+        # which never filters rollouts; self_rollout uses a keep-all sibling path.
+        mode = context_mode(str(_cfg_get(self, "ocseo_actuator", None) or "da"), privileged_text_source)
+        if mode == "none":
+            self._rlcsd_step_metrics = {}
+            return None
+        if mode == "self_rollout":
+            return _compute_ocseo_self_rollout_inputs(self, batch)
     if privileged_text_source == "self_rollout":
         return _compute_self_rollout_teacher_inputs(self, batch)
 
@@ -1156,8 +1167,73 @@ def _compute_teacher_log_probs(self, batch: DataProto) -> DataProto | None:
         teacher_prompts=teacher_prompts,
         responses=responses,
         prefix="teacher")
-    if loss_mode == "srpo":
+    if loss_mode in ("srpo", "ocseo"):
+        # solution_answer mode guarantees a non-empty GT solution for every rollout.
         teacher_batch.batch["teacher_available"] = torch.ones(batch_size, dtype=torch.bool)
+    return teacher_batch
+
+
+def _compute_ocseo_self_rollout_inputs(self, batch: DataProto) -> DataProto | None:
+    """DA-OCSEO success contexts from verified successful siblings, keeping every rollout.
+
+    Unlike the baseline self_rollout path this never filters the batch: rollouts
+    without a non-self successful sibling get a placeholder prompt and
+    teacher_available=False, so they keep their GRPO loss and abstain from the
+    auxiliary (proposal §6: "where no usable score exists, abstain").
+    """
+    batch_size = len(batch)
+    self._data_metric_overrides = {}
+    uid_values = batch.non_tensor_batch.get("uid")
+    if uid_values is None:
+        raise ValueError("ocseo with privileged_text_source=self_rollout requires uid rollout groups.")
+    problems, _, _ = self._extract_problems_answers_solutions(batch)
+    responses = batch.batch["responses"]
+    responses_text = self.tokenizer.batch_decode(responses, skip_special_tokens=True)
+    reward_tensor = (
+        batch.batch["token_level_scores"] if "token_level_scores" in batch.batch.keys() else batch.batch["rm_scores"]
+    )
+    rewards = (reward_tensor.sum(dim=-1) if reward_tensor.dim() > 1 else reward_tensor).detach().cpu().tolist()
+    uids = [str(u) for u in uid_values.tolist()]
+    sources = assign_sibling_sources(uids, rewards, random)
+
+    cache = {}
+    teacher_prompts = []
+    for idx, src_idx in enumerate(sources):
+        if src_idx is None:
+            context = _materialize_teacher_context(
+                self,
+                problem=problems[idx],
+                answer="teacher unavailable",
+                solution="No verified successful sibling is available for this rollout.",
+            )
+            teacher_prompts.append(context["prompt"])
+            continue
+        if src_idx not in cache:
+            payload = _build_teacher_context_payloads(
+                self,
+                problems=[problems[src_idx]],
+                ground_truths=["successful rollout"],
+                solutions=[responses_text[src_idx]],
+            )
+            cache[src_idx] = payload["teacher_prompts"][0]
+        teacher_prompts.append(cache[src_idx])
+
+    available = np.asarray([s is not None for s in sources], dtype=bool)
+    groups = {}
+    for idx, uid in enumerate(uids):
+        groups.setdefault(uid, []).append(idx)
+    self._rlcsd_step_metrics = {
+        "ocseo_ctx/available_frac": float(available.mean()) if batch_size else 0.0,
+        "ocseo_ctx/success_available_frac": float(
+            available[[i for i in range(batch_size) if rewards[i] > 0]].mean()
+        ) if any(r > 0 for r in rewards) else 0.0,
+        "ocseo_ctx/groups_without_success": float(
+            sum(1 for m in groups.values() if not any(rewards[i] > 0 for i in m))
+        ),
+    }
+    teacher_batch = _build_teacher_batch_from_prompts(
+        self, teacher_prompts=teacher_prompts, responses=responses, prefix="teacher")
+    teacher_batch.batch["teacher_available"] = torch.from_numpy(available.copy())
     return teacher_batch
 
 

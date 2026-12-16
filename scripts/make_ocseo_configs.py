@@ -196,9 +196,13 @@ CALIB_STEPS = 20
 # 200-step single-seed pilot (GPU 0): grpo vs da_masked, eval (mean@12 on AMC23/AIME24/AIME25)
 # and a checkpoint every 50 steps, shuffled prompts (seed 1: both arms see the same prompts).
 PILOT_STEPS = 200
-PILOT_LAMBDA = None  # set from the calibration result; da_masked is not generated until then
+# Calibration (20 steps): lambda 0.03 / 0.1 left entropy and reward unchanged; 0.1 raised the
+# gradient norm 6% with no ill effect. 0.3 (~7% of the loss) is the pilot strength.
+PILOT_LAMBDA = 0.3
+# val_batch_size 143 = every eval problem in one vLLM batch: with 9 batches of 16 each batch waited
+# for its longest (up to 38912-token) answer, and one evaluation took ~6.8 h on one A100.
 PILOT = {**SMOKE, "shuffle": True, "eval_steps": 50, "save_steps": 50, "val_n": 12, "val_before_train": True,
-         "val_dataset": "amc23,aime24,aime25"}
+         "val_dataset": "amc23,aime24,aime25", "val_batch_size": 143}
 # Zero-strength baseline that still runs the scoring pass, so |C| and the d>0 / d<0 entropy
 # split are logged for GRPO too (weights are 0: the update is exactly GRPO's).
 _GRPO_SCORED = ("p0", "da", "soft", "rollout", _ZERO, "none")

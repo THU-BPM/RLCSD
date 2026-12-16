@@ -23,7 +23,7 @@ val_n: 12
 val_temperature: 0.6
 val_top_p: 0.95
 val_top_k: 20
-val_batch_size: 16
+val_batch_size: 143
 privileged_text_mode: solution_answer
 vllm_gpu_memory_utilization: 0.6
 vllm_tensor_parallel_size: 1

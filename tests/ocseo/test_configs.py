@@ -171,7 +171,9 @@ def test_one_gpu_pilot_suite():
         assert c["shuffle"] is True and c["seed"] == 1
         assert c["eval_steps"] == 50 and c["save_steps"] == 50 and c["val_n"] == 12
         assert c["val_dataset"] == "amc23,aime24,aime25"
+        assert c["val_batch_size"] == 143  # all 143 eval problems in one vLLM batch (9 batches took ~6.8 h)
         assert "1gpu_pilot" in c["output_dir"]
+    assert gen.PILOT_LAMBDA == 0.3  # chosen after the 20-step calibration (0.03 / 0.1 showed no effect)
     if gen.PILOT_LAMBDA is None:
         assert set(cfgs) == {"qwen3_1_7b_grpo"}
     else:

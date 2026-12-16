@@ -160,10 +160,17 @@ What it did reveal is the scale of $C_t$:
 magnitude, while the 90th percentile is steady. Setting $\tau$ to the median made $d_t$ a noisy sign,
 so $\tau$ is now the per-batch 90th percentile.*
 
-**Running now (single A100):** a λ calibration (`da_masked` at λ = 0.03 and 0.1, 20 steps), then
-`grpo` and `da_masked` for 200 steps each with seed 1. Both evaluate on AMC23/AIME24/AIME25 every
-50 steps and save a checkpoint every 50 steps. A one-seed result is a go/no-go signal for the
-multi-seed study, not a final claim.
+**λ calibration (done).** `da_masked` ran 20 steps at λ = 0.03 and λ = 0.1 on the same prompts as
+`grpo`. Neither changed entropy or reward measurably (entropy difference under 0.001, reward
+difference under 0.002), and λ = 0.1 raised the gradient norm by 6% with no ill effect. Twenty
+steps at learning rate 1e-6 are too short to separate "works slowly" from "does not work", so the
+pilot uses the stronger **λ = 0.3**.
+
+**Running now (single A100):** `grpo`, then `da_masked` (λ = 0.3), 200 steps each with seed 1.
+Both evaluate on AMC23/AIME24/AIME25 (mean@12) every 50 steps and save a checkpoint every 50 steps.
+After each run only its best-evaluated checkpoint is kept. A guard stops `da_masked` early if its
+entropy exceeds 2× `grpo`'s over 10 steps or its reward lags `grpo`'s by more than 0.15 over 20
+steps. A one-seed result is a go/no-go signal for the multi-seed study, not a final claim.
 
 ## Quick start
 

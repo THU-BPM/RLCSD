@@ -41,6 +41,7 @@ def token_scores(
       kl        = KL(q+_t || p_t)                   (KL selective-entropy score)
       alignment = C_t = <q+_t - p_t, e_t>,  e_t = -p_t ⊙ (log p_t + H(p_t))   (§5)
       old_lp    = log p_t(y_t)                      (parity check vs old_log_probs)
+      entropy   = H(p_t)                            (frozen; for the d>0 / d<0 entropy split)
 
     Positions whose p or q+ row is not a finite distribution, and any
     non-finite result, are NaN so that callers abstain there.
@@ -52,7 +53,7 @@ def token_scores(
     dtype = torch.promote_types(old_log_probs.dtype, torch.float32)
     T = old_log_probs.shape[1]
     chunk = max(int(chunk), 1)
-    pieces: dict[str, list[torch.Tensor]] = {k: [] for k in ("p0", "kl", "alignment", "old_lp")}
+    pieces: dict[str, list[torch.Tensor]] = {k: [] for k in ("p0", "kl", "alignment", "old_lp", "entropy")}
     for start in range(0, T, chunk):
         sl = slice(start, min(start + chunk, T))
         lp = old_log_probs[:, sl].detach().to(dtype)
@@ -67,6 +68,7 @@ def token_scores(
             "kl": kl,
             "alignment": ((q - p) * e).sum(-1),
             "old_lp": lp.gather(-1, idx).squeeze(-1),
+            "entropy": H.squeeze(-1),
         }
         row_ok = torch.isfinite(torch.logsumexp(lp, -1)) & torch.isfinite(torch.logsumexp(lq, -1))
         for k, v in out.items():

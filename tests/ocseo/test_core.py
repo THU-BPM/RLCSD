@@ -264,3 +264,13 @@ def test_control_direction_flip_and_shuffle():
     import pytest as _pt
     with _pt.raises(ValueError):
         control_direction(d, sel, "bogus", torch.Generator())
+
+
+def test_token_scores_entropy_is_old_policy_entropy():
+    torch.manual_seed(3)
+    old = torch.randn(2, 9, 7).log_softmax(-1)
+    pos = torch.randn(2, 9, 7).log_softmax(-1)
+    ids = torch.randint(0, 7, (2, 9))
+    s = token_scores(old, pos, ids, chunk=4)
+    H = -(old.exp() * old).sum(-1)
+    assert torch.allclose(s["entropy"], H, atol=1e-6)

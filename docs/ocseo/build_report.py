@@ -63,7 +63,7 @@ MAPPING = [
     ("§5.1 example", "p=(.7,.3), Q=(.2,.9) → C ≈ .1276; swap → C < 0", ["src/ocseo/core.py:def token_scores"],
      "test_worked_example"),
     ("§6 direction", "d = tanh(Ĉ/τ) frozen; hard sign; dead zone", ["src/ocseo/core.py:def direction",
-     "src/ocseo/actor.py:if settings.tau_mode == \"batch_median\""], "test_direction_modes, test_batch_median_tau"),
+     "src/ocseo/actor.py:elif settings.tau_mode == \"batch_p90\""], "test_direction_modes, test_batch_p90_tau"),
     ("RQ1 (§1)", "does C give the correct direction? (falsification)", ["src/ocseo/core.py:def control_direction"],
      "test_control_direction_flip_and_shuffle"),
     ("§6 loss", "minimise L_RL − λ⟨I d H⟩₊ with current entropy",

@@ -1157,7 +1157,7 @@ class DataParallelPPOActor(BasePPOActor):
                     f"ocseo actuator {st.actuator!r} needs success-context teacher inputs and teacher_available"
                 )
             teacher_available = data.batch["teacher_available"].bool()
-            pieces = {"p0": [], "kl": [], "alignment": [], "old_lp": []}
+            pieces = {"p0": [], "kl": [], "alignment": [], "old_lp": [], "entropy": []}
             for mb in data.split(st.score_micro_batch_size):
                 mb = mb.to(get_device_id())
                 inputs = {**mb.batch, **mb.non_tensor_batch, "pad_token_id": pad_token_id}

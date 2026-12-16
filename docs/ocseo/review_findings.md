@@ -16,7 +16,7 @@ code only and made no edits.
 |---|---|---|
 | Critical | No arm tests whether the *sign* of C matters | **Fixed.** Added the arms `da_masked_flip` and `da_masked_signshuffle`, backed by `control_direction` |
 | Important | P0 vs DA-masked changes two things at once | **Fixed.** Added the arm `da_hybrid`, which keeps P0's β term |
-| Important | τ = 0.05 may leave DA inert (abs(C) is about 1e-3) | **Fixed.** `ocseo_tau_mode: batch_median` in every DA arm; `ocseo/tau` logged |
+| Important | τ = 0.05 may leave DA inert (abs(C) is about 1e-3) | **Fixed.** per-batch τ in every DA arm (first the median; after the 1-GPU smoke run the 90th percentile, `batch_p90`); `ocseo/tau` logged |
 | Important | top-p 0.95 / top-k 20 sampling clashes with full-softmax entropy | **Fixed.** Training sampling is untruncated in every arm; eval is unchanged |
 | Important | A truncated teacher prompt loses the problem statement | **Fixed.** Such a rollout now abstains; `ocseo_ctx/teacher_truncated_frac` is logged |
 | Important | The sibling context said "answer: successful rollout" | **Fixed.** It now uses the real GT answer |

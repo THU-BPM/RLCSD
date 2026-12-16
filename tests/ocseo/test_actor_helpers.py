@@ -181,3 +181,38 @@ def test_weight_mass_metric():
     # plain: every score-valid success token carries |w| = 0.01; N = success tokens = 4
     assert m["ocseo/weight_mass"] == pytest.approx(0.01)
     assert "ocseo/tau" in m
+
+
+def test_batch_p90_tau():
+    """Smoke run: median|C| ~ 1e-6 (noise) while p90|C| ~ 0.07 — the DA arms use p90."""
+    B, T = 2, 50
+    sc = _scores(B, T)
+    mask, rewards, avail = torch.ones(B, T), torch.ones(B), torch.ones(B, dtype=torch.bool)
+    st = OcseoSettings.from_config({"ocseo_tau_mode": "batch_p90", "ocseo_score": "none", "ocseo_lambda": 1.0})
+    out = build_frozen_targets(sc, mask, rewards, avail, st, torch.Generator().manual_seed(0))
+    tau = sc["alignment"].abs().flatten().quantile(0.9)
+    assert out["ocseo_tau"].item() == pytest.approx(tau.item(), rel=1e-5)
+    assert torch.allclose(out["ocseo_direction"], torch.tanh(sc["alignment"] / tau), atol=1e-6)
+
+
+def test_entropy_split_metrics():
+    """Mean frozen old-policy entropy on selected tokens with d > 0 and with d < 0."""
+    B, T = 1, 6
+    sc = _scores(B, T)
+    sc["alignment"] = torch.tensor([[0.2, -0.2, 0.3, -0.1, 0.4, -0.3]])
+    sc["entropy"] = torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]])
+    mask, rewards, avail = torch.ones(B, T), torch.ones(B), torch.ones(B, dtype=torch.bool)
+    st = OcseoSettings.from_config({"ocseo_score": "none", "ocseo_lambda": 1.0})
+    out = build_frozen_targets(sc, mask, rewards, avail, st, torch.Generator().manual_seed(0))
+    m = ocseo_metrics(out, mask, rewards)
+    assert m["ocseo/entropy_dpos_mean"] == pytest.approx(3.0)
+    assert m["ocseo/entropy_dneg_mean"] == pytest.approx(4.0)
+    assert m["ocseo/entropy_selected_mean"] == pytest.approx(3.5)
+
+
+def test_entropy_split_metrics_absent_scores_are_zero():
+    mask, rewards = torch.ones(1, 3), torch.ones(1)
+    out = build_frozen_targets(None, mask, rewards, None,
+                               OcseoSettings.from_config({"ocseo_actuator": "global"}), torch.Generator())
+    m = ocseo_metrics(out, mask, rewards)
+    assert m["ocseo/entropy_dpos_mean"] == 0.0 and m["ocseo/entropy_dneg_mean"] == 0.0

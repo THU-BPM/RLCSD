@@ -29,7 +29,7 @@ from .core import (
 )
 
 TEACHERS = {"rollout", "fixed"}
-TAU_MODES = {"fixed", "batch_median"}
+TAU_MODES = {"fixed", "batch_median", "batch_p90"}
 
 _DEFAULTS = {
     "ocseo_score": "p0",
@@ -118,6 +118,14 @@ class OcseoSettings:
         return self.actuator != "global"
 
 
+def _quantile(v: torch.Tensor, q: float) -> torch.Tensor:
+    """Linear-interpolated quantile (torch.quantile semantics) without its 16M-element limit."""
+    v = v.flatten().float().sort().values
+    pos = q * (v.numel() - 1)
+    lo, hi = int(pos), min(int(pos) + 1, v.numel() - 1)
+    return v[lo] + (v[hi] - v[lo]) * (pos - lo)
+
+
 @torch.no_grad()
 def build_frozen_targets(scores, response_mask, rewards, teacher_available, settings: OcseoSettings,
                          generator: torch.Generator) -> dict[str, torch.Tensor]:
@@ -142,6 +150,7 @@ def build_frozen_targets(scores, response_mask, rewards, teacher_available, sett
             "ocseo_direction": zeros.clone(),
             "ocseo_aux_mask": mask.clone(),
             "ocseo_tau": torch.tensor(float(settings.tau)),
+            "ocseo_entropy": zeros.clone(),
         }
 
     if scores is None:
@@ -161,6 +170,10 @@ def build_frozen_targets(scores, response_mask, rewards, teacher_available, sett
     if settings.tau_mode == "batch_median" and valid.any():
         # Frozen per-batch scale: tanh(C / median|C|) puts the typical token at d ≈ ±0.76.
         tau = align[valid].abs().median().clamp_min(1e-12)
+    elif settings.tau_mode == "batch_p90" and valid.any():
+        # |C| is heavy-tailed (1-GPU smoke: median ~1e-6, p90 ~0.07): scale by the p90 so
+        # large-|C| tokens get |d| ~ 0.76 and noise-level C gets d ~ 0.
+        tau = _quantile(align[valid].abs(), 0.9).clamp_min(1e-12)
     else:
         tau = torch.tensor(float(settings.tau))
     if settings.actuator in ("da", "da_hybrid"):
@@ -179,6 +192,8 @@ def build_frozen_targets(scores, response_mask, rewards, teacher_available, sett
         "ocseo_direction": d,
         "ocseo_aux_mask": success,
         "ocseo_tau": tau.detach().float().cpu(),
+        "ocseo_entropy": torch.where(valid, scores["entropy"].float().to(mask.device), zeros)
+        if "entropy" in scores else zeros.clone(),
     }
 
 
@@ -212,7 +227,7 @@ def ocseo_metrics(targets, response_mask, rewards, old_log_probs=None, old_lp_ch
         "ocseo/score_valid_tokens": float(valid.sum()),
         "ocseo/alignment_mean": float(align.mean()) if align.numel() else 0.0,
         "ocseo/abs_alignment_p50": float(align.abs().median()) if align.numel() else 0.0,
-        "ocseo/abs_alignment_p90": float(align.abs().quantile(0.9)) if align.numel() else 0.0,
+        "ocseo/abs_alignment_p90": float(_quantile(align.abs(), 0.9)) if align.numel() else 0.0,
         "ocseo/dir_pos_frac": _frac(((d > 0) & selected).sum(), selected.sum()),
         "ocseo/dir_neg_frac": _frac(((d < 0) & selected).sum(), selected.sum()),
         "ocseo/weight_abs_mean": float(targets["ocseo_weight"][mask].abs().mean()) if mask.any() else 0.0,
@@ -220,6 +235,11 @@ def ocseo_metrics(targets, response_mask, rewards, old_log_probs=None, old_lp_ch
         "ocseo/weight_mass": _frac(targets["ocseo_weight"].abs().sum(), targets["ocseo_aux_mask"].sum()),
         "ocseo/tau": float(targets["ocseo_tau"]),
     }
+    # Frozen old-policy entropy on selected tokens, split by the sign of d: the mechanism
+    # check (DA should raise entropy where d > 0 and lower it where d < 0 over training).
+    ent = targets.get("ocseo_entropy")
+    for name, sel in (("dpos", selected & (d > 0)), ("dneg", selected & (d < 0)), ("selected", selected & valid)):
+        m[f"ocseo/entropy_{name}_mean"] = float(ent[sel].mean()) if ent is not None and sel.any() else 0.0
     if old_log_probs is not None and old_lp_check is not None:
         diff = (old_lp_check.float() - old_log_probs.float().to(old_lp_check.device)).abs()
         ok = mask.to(diff.device) & torch.isfinite(diff)

@@ -50,7 +50,7 @@ def _check_suite(dirname, prefix, extra_arms=()):
         assert _strength(c) == strong, arm
         assert c.get("ocseo_direction_control", "none") == CONTROLS.get(arm, "none"), arm
         if act in ("da", "da_hybrid"):
-            assert c["ocseo_tau_mode"] == "batch_median", arm
+            assert c["ocseo_tau_mode"] == "batch_p90", arm
     base = None
     for name, c in cfgs.items():
         b = {k: v for k, v in c.items() if k not in ARM_KEYS and not k.startswith(("ocseo_", "rlcsd_"))}
@@ -139,3 +139,46 @@ def test_one_gpu_smoke_suite():
         assert "1gpu_smoke" in c["output_dir"]
     script = (ROOT / "scripts" / "math_deepmath_ocseo_1gpu_smoke" / "run_qwen3_1_7b_da_masked.sh").read_text()
     assert 'CUDA_VISIBLE_DEVICES:-0}' in script
+
+
+def test_one_gpu_calibration_suite():
+    """lambda calibration: da_masked at 0.03 / 0.1, same data order as the grpo smoke run."""
+    cfgs = _load("math_deepmath_ocseo_1gpu_calib")
+    smoke = _load("math_deepmath_ocseo_1gpu_smoke")["qwen3_1_7b_grpo"]
+    assert set(cfgs) == {"qwen3_1_7b_da_masked_lam3e-2", "qwen3_1_7b_da_masked_lam1e-1"}
+    for name, lam in (("qwen3_1_7b_da_masked_lam3e-2", 0.03), ("qwen3_1_7b_da_masked_lam1e-1", 0.1)):
+        c = cfgs[name]
+        assert c["ocseo_lambda"] == c["ocseo_alpha"] == c["ocseo_beta"] == lam
+        assert (c["ocseo_score"], c["ocseo_actuator"], c["ocseo_tau_mode"]) == ("p0", "da", "batch_p90")
+        for k in ("seed", "n_gpus_per_node", "ppo_mini_batch_size", "per_device_batch_size", "max_completion_length"):
+            assert c[k] == smoke[k], (name, k)
+        assert c.get("shuffle", False) is False  # same prompt order as the grpo smoke reference
+        assert c["eval_steps"] == -1 and c["save_steps"] == -1
+    script = (ROOT / "scripts" / "math_deepmath_ocseo_1gpu_calib" / "run_qwen3_1_7b_da_masked_lam1e-1.sh").read_text()
+    assert "trainer.total_training_steps=20" in script and "CUDA_VISIBLE_DEVICES:-0}" in script
+
+
+def test_one_gpu_pilot_suite():
+    """200-step single-seed pilot: grpo (scored, zero strength) vs da_masked; eval + ckpt every 50."""
+    cfgs = _load("math_deepmath_ocseo_1gpu_pilot")
+    g = cfgs["qwen3_1_7b_grpo"]
+    # The baseline runs the scoring pass at zero strength, so both arms log |C| and the entropy split.
+    assert (g["ocseo_score"], g["ocseo_actuator"], g["ocseo_tau_mode"]) == ("p0", "da", "batch_p90")
+    assert g["ocseo_lambda"] == g["ocseo_alpha"] == g["ocseo_beta"] == 0.0
+    assert g["val_before_train"] is True  # base-model score, measured once
+    for c in cfgs.values():
+        assert c["n_gpus_per_node"] == 1 and c["ppo_mini_batch_size"] == 8 and c["use_swanlab"] is False
+        assert c["shuffle"] is True and c["seed"] == 1
+        assert c["eval_steps"] == 50 and c["save_steps"] == 50 and c["val_n"] == 12
+        assert c["val_dataset"] == "amc23,aime24,aime25"
+        assert "1gpu_pilot" in c["output_dir"]
+    if gen.PILOT_LAMBDA is None:
+        assert set(cfgs) == {"qwen3_1_7b_grpo"}
+    else:
+        d = cfgs["qwen3_1_7b_da_masked"]
+        assert d["ocseo_lambda"] == d["ocseo_alpha"] == d["ocseo_beta"] == gen.PILOT_LAMBDA
+        assert d["val_before_train"] is False
+        base = {k: v for k, v in g.items() if not k.startswith("ocseo_") and k not in ARM_KEYS | {"val_before_train"}}
+        assert base == {k: v for k, v in d.items() if not k.startswith("ocseo_") and k not in ARM_KEYS | {"val_before_train"}}
+    script = (ROOT / "scripts" / "math_deepmath_ocseo_1gpu_pilot" / "run_qwen3_1_7b_grpo.sh").read_text()
+    assert "trainer.total_training_steps=200" in script and "CUDA_VISIBLE_DEVICES:-0}" in script

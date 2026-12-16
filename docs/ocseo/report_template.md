@@ -94,9 +94,16 @@ success.
 Minimising Σ w_t H_t with w_t = −λ d_t **raises** entropy where C_t > 0 and lowers it where
 C_t < 0. This is the sign of the proposition (§5) and is pinned by `test_entropy_gradient_direction`.
 
-**DA arms use a per-batch τ.** τ is the median of abs(C) over score-valid tokens
-(`ocseo_tau_mode: batch_median`), frozen per batch and logged as `ocseo/tau`. A fixed
-τ = 0.05 would make d ≈ 0 when abs(C) is about 1e-3.
+**DA arms use a per-batch τ = 90th percentile of abs(C).** τ is computed over score-valid
+tokens (`ocseo_tau_mode: batch_p90`), frozen per batch and logged as `ocseo/tau`. The
+1-GPU smoke run showed abs(C) is heavy-tailed: its median moved between 2e-8 and 7e-5 from
+batch to batch, so the earlier median rule (`batch_median`, still available) turned d into a
+noisy sign, while the 90th percentile stayed at 0.063–0.079. With the p90 rule, large-C tokens
+get abs(d) ≈ 0.76 and noise-level C gets d ≈ 0.
+
+**Entropy split (mechanism check).** Every scored step logs the frozen old-policy entropy on
+selected tokens with d > 0 and with d < 0 (`ocseo/entropy_dpos_mean`, `ocseo/entropy_dneg_mean`).
+If DA works as designed, the first rises and the second falls relative to a zero-strength run.
 
 **Falsification controls.** The flip and shuffle arms test RQ1 directly: does the *sign* of
 C carry information beyond an entropy bonus on successful tokens?

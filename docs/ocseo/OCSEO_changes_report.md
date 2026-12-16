@@ -1,7 +1,7 @@
 ---
 title: "DA-OCSEO implementation — change report"
 subtitle: "Directionally Adaptive Outcome-Conditioned Selective Entropy Optimization in the RLCSD / veRL codebase"
-date: "2026-12-15 · branch `da-ocseo` · commit 4b552fe"
+date: "2026-12-15 · branch `da-ocseo` · commit f53a552"
 geometry: margin=2cm
 fontsize: 10pt
 colorlinks: true
@@ -14,7 +14,7 @@ header-includes:
 
 This report lists every change made to implement the DA-OCSEO training method from
 *09_DA_OCSEO_Implementation.pdf*. It shows where each part of the proposal lives in the code
-and how it was tested. File references are `path:line` at commit 4b552fe.
+and how it was tested. File references are `path:line` at commit f53a552.
 
 **Done:**
 
@@ -23,7 +23,7 @@ and how it was tested. File references are `path:line` at commit 4b552fe.
 - success contexts;
 - data preparation;
 - generated arm configs and the launcher wiring;
-- 53 CPU tests, including a real `update_policy` step on a tiny model.
+- 60 CPU tests, including a real `update_policy` step on a tiny model.
 
 **Not done:**
 
@@ -55,16 +55,16 @@ success.
 | Proposal | What it says | Where it is coded | Tested by |
 |---|---|---|---|
 | §2 notation | p_t = π_old(·\|h_t); q̂⁺_t proxy from a success-conditioned prompt; binary R | `core.py:31`; `dp_actor.py:1129` | test_ocseo_da_update_runs_and_logs (parity) |
-| §2 P0 mask | I_t = 1[q̂⁺(y_t) > trajectory mean] | `core.py:91` | test_mean_mask_rule |
-| §2 R(I), ⟨·⟩₊ | ⟨[αI − β(1−I)]H⟩₊ over successful tokens | `core.py:157`; `actor.py:186` | test_aux_weights_table, test_all_fail_zero_aux |
-| §3 detach | masks, directions, teacher scores detached | `core.py:30`; `core.py:190` | test_scores_no_grad, test_weights_are_detached_in_loss |
-| §5 proposition | e = −p⊙(log p + H), C = ⟨q⁺ − p, e⟩, ⟨∇V, e⟩ = V·C | `core.py:68` | test_alignment_identity |
+| §2 P0 mask | I_t = 1[q̂⁺(y_t) > trajectory mean] | `core.py:93` | test_mean_mask_rule |
+| §2 R(I), ⟨·⟩₊ | ⟨[αI − β(1−I)]H⟩₊ over successful tokens | `core.py:159`; `actor.py:201` | test_aux_weights_table, test_all_fail_zero_aux |
+| §3 detach | masks, directions, teacher scores detached | `core.py:30`; `core.py:192` | test_scores_no_grad, test_weights_are_detached_in_loss |
+| §5 proposition | e = −p⊙(log p + H), C = ⟨q⁺ − p, e⟩, ⟨∇V, e⟩ = V·C | `core.py:69` | test_alignment_identity |
 | §5.1 example | p=(.7,.3), Q=(.2,.9) → C ≈ .1276; swap → C < 0 | `core.py:31` | test_worked_example |
-| §6 direction | d = tanh(Ĉ/τ) frozen; hard sign; dead zone | `core.py:115`; `actor.py:161` | test_direction_modes, test_batch_median_tau |
-| RQ1 (§1) | does C give the correct direction? (falsification) | `core.py:134` | test_control_direction_flip_and_shuffle |
+| §6 direction | d = tanh(Ĉ/τ) frozen; hard sign; dead zone | `core.py:117`; `actor.py:173` | test_direction_modes, test_batch_p90_tau |
+| RQ1 (§1) | does C give the correct direction? (falsification) | `core.py:136` | test_control_direction_flip_and_shuffle |
 | §6 loss | minimise L_RL − λ⟨I d H⟩₊ with current entropy | `dp_actor.py:1682`; `core_algos.py:1356` | test_entropy_gradient_direction, test_positive_strength_changes_update |
-| §6 abstain | no usable score → no auxiliary | `core.py:79`; `contexts.py:24` | test_single_success_abstains_keeps_all, test_nonfinite_scores_abstain |
-| §6 logging | selected fraction, aux loss, cost | `actor.py:200` | test_metrics_keys |
+| §6 abstain | no usable score → no auxiliary | `core.py:81`; `contexts.py:24` | test_single_success_abstains_keeps_all, test_nonfinite_scores_abstain |
+| §6 logging | selected fraction, aux loss, cost | `actor.py:215` | test_metrics_keys |
 | §7 arms | P0, random, KL, global, DA everywhere, DA masked, variants | `make_ocseo_configs.py:106` | test_primary_suite, test_secondary_suite |
 | §8 protocol | G=8, identical settings across arms, 3 paired seeds | `make_ocseo_configs.py:27`; `_run_verl.sh:543` | test_arms_share_base_settings |
 | Supp. §3.1 | alignment from frozen ordinary + positive distributions | `dp_actor.py:1180` | test_chunked_equals_dense |
@@ -84,7 +84,7 @@ success.
    - For each micro-batch it forwards the ordinary prompt (p_t) and the success-context prompt (q̂⁺_t). The teacher weights are the live weights for `ocseo_teacher=rollout`, or the frozen initial shadow for `fixed`.
    - `token_scores` reduces the full vocabulary in position chunks to the per-token scalars P0, KL and C_t.
    - The full logits are freed immediately. The teacher prompts are then dropped from the batch.
-4. **Frozen targets.** `build_frozen_targets` (`src/ocseo/actor.py:122`) turns the scores into the mask I_t, the direction d_t and a detached weight w_t per token, stored as `ocseo_weight`.
+4. **Frozen targets.** `build_frozen_targets` (`src/ocseo/actor.py:130`) turns the scores into the mask I_t, the direction d_t and a detached weight w_t per token, stored as `ocseo_weight`.
 5. **Loss (actor minibatch loop).**
    - Per minibatch, `aux_denominator` all-reduces the number of valid tokens of successful rollouts (`third_party/verl/verl/workers/actor/dp_actor.py:1320`).
    - Per micro-batch, `aux = Σ w_t·H_θ,t / N₊ · dp_size` is added to the unchanged vanilla GRPO loss (`third_party/verl/verl/workers/actor/dp_actor.py:1682`). H_θ is the **current, differentiable** entropy from the same forward pass. The `dp_size` factor cancels FSDP's gradient averaging, so the result equals ⟨·⟩₊ over the global minibatch.
@@ -111,9 +111,16 @@ success.
 Minimising Σ w_t H_t with w_t = −λ d_t **raises** entropy where C_t > 0 and lowers it where
 C_t < 0. This is the sign of the proposition (§5) and is pinned by `test_entropy_gradient_direction`.
 
-**DA arms use a per-batch τ.** τ is the median of abs(C) over score-valid tokens
-(`ocseo_tau_mode: batch_median`), frozen per batch and logged as `ocseo/tau`. A fixed
-τ = 0.05 would make d ≈ 0 when abs(C) is about 1e-3.
+**DA arms use a per-batch τ = 90th percentile of abs(C).** τ is computed over score-valid
+tokens (`ocseo_tau_mode: batch_p90`), frozen per batch and logged as `ocseo/tau`. The
+1-GPU smoke run showed abs(C) is heavy-tailed: its median moved between 2e-8 and 7e-5 from
+batch to batch, so the earlier median rule (`batch_median`, still available) turned d into a
+noisy sign, while the 90th percentile stayed at 0.063–0.079. With the p90 rule, large-C tokens
+get abs(d) ≈ 0.76 and noise-level C gets d ≈ 0.
+
+**Entropy split (mechanism check).** Every scored step logs the frozen old-policy entropy on
+selected tokens with d > 0 and with d < 0 (`ocseo/entropy_dpos_mean`, `ocseo/entropy_dneg_mean`).
+If DA works as designed, the first rises and the second falls relative to a zero-strength run.
 
 **Falsification controls.** The flip and shuffle arms test RQ1 directly: does the *sign* of
 C carry information beyond an entropy bonus on successful tokens?
@@ -151,7 +158,7 @@ mixes the context effect with drift from θ₀ to θ_old.
 
 # 7. Tests
 
-The suite was run on CPU with PyTorch 2.14.1: **53 passed in 18.23s**.
+The suite was run on CPU with PyTorch 2.14.1: **60 passed in 18.90s**.
 Command: `PYTHONPATH=<deps>:third_party/verl:. python3 -m pytest tests/ocseo -q`.
 
 | Test file | What it checks |
@@ -183,7 +190,7 @@ code only and made no edits.
 |---|---|---|
 | Critical | No arm tests whether the *sign* of C matters | **Fixed.** Added the arms `da_masked_flip` and `da_masked_signshuffle`, backed by `control_direction` |
 | Important | P0 vs DA-masked changes two things at once | **Fixed.** Added the arm `da_hybrid`, which keeps P0's β term |
-| Important | τ = 0.05 may leave DA inert (abs(C) is about 1e-3) | **Fixed.** `ocseo_tau_mode: batch_median` in every DA arm; `ocseo/tau` logged |
+| Important | τ = 0.05 may leave DA inert (abs(C) is about 1e-3) | **Fixed.** per-batch τ in every DA arm (first the median; after the 1-GPU smoke run the 90th percentile, `batch_p90`); `ocseo/tau` logged |
 | Important | top-p 0.95 / top-k 20 sampling clashes with full-softmax entropy | **Fixed.** Training sampling is untruncated in every arm; eval is unchanged |
 | Important | A truncated teacher prompt loses the problem statement | **Fixed.** Such a rollout now abstains; `ocseo_ctx/teacher_truncated_frac` is logged |
 | Important | The sibling context said "answer: successful rollout" | **Fixed.** It now uses the real GT answer |

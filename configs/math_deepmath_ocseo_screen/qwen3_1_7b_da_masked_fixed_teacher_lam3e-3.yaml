@@ -51,7 +51,7 @@ ocseo_score: p0
 ocseo_actuator: da
 ocseo_direction: soft
 ocseo_direction_control: none
-ocseo_tau_mode: batch_median
+ocseo_tau_mode: batch_p90
 ocseo_teacher: fixed
 ocseo_lambda: 0.003
 ocseo_alpha: 0.003

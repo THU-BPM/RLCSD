@@ -150,6 +150,21 @@ class PolicyLossConfig(BaseConfig):
     rlcsd_residual_clip_high: Optional[float] = None
     rlcsd_k_max: Optional[int] = None
     srpo_beta: Optional[float] = None
+    # DA-OCSEO (src/ocseo): directionally adaptive selective entropy.
+    ocseo_score: Optional[str] = None  # p0 | kl | random | none
+    ocseo_actuator: Optional[str] = None  # plain | da | da_hybrid | global
+    ocseo_direction: Optional[str] = None  # soft | hard | deadzone
+    ocseo_direction_control: Optional[str] = None  # none | flip | shuffle (sign falsification)
+    ocseo_tau_mode: Optional[str] = None  # fixed | batch_median
+    ocseo_teacher: Optional[str] = None  # rollout (pi_old) | fixed (initial weights)
+    ocseo_lambda: Optional[float] = None
+    ocseo_alpha: Optional[float] = None
+    ocseo_beta: Optional[float] = None
+    ocseo_tau: Optional[float] = None
+    ocseo_deadzone: Optional[float] = None
+    ocseo_score_chunk: Optional[int] = None
+    ocseo_score_micro_batch_size: Optional[int] = None
+    ocseo_seed: Optional[int] = None
 
 
 @dataclass

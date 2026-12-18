@@ -112,10 +112,11 @@ ROPE_SCALING_TYPE=$(Y rope_scaling_type "")
 ROPE_SCALING_FACTOR=$(Y rope_scaling_factor "")
 ROPE_SCALING_ORIGINAL_MAX_POSITION_EMBEDDINGS=$(Y rope_scaling_original_max_position_embeddings "")
 KL_LOSS_COEF=$(Y kl_loss_coef "")
+SEED=$(Y seed "")
 RESUME_DIR=""
 SWANLAB_RUN_ID_OVERRIDE=""
 
-NUM_DP=$((8 / TP))
+NUM_DP=$((N_GPUS_PER_NODE / TP))
 ROLLOUT_BATCH=$((BS * NUM_DP))                    # prompts per rollout
 ROLLOUT_SAMPLES=$((ROLLOUT_BATCH * GROUP_SIZE))    # samples per rollout
 
@@ -145,10 +146,10 @@ USE_LORA_LOWER=$(echo "$USE_LORA" | tr '[:upper:]' '[:lower:]')
 USE_CUSTOM_REWARD_FUNCTION_LOWER=$(echo "$USE_CUSTOM_REWARD_FUNCTION" | tr '[:upper:]' '[:lower:]')
 
 case "$METHOD" in
-    grpo|opd|opsd|opsd_ectr|sdpo|rlsd|rlsd_ectr|srpo|rlcsd)
+    grpo|opd|opsd|opsd_ectr|sdpo|rlsd|rlsd_ectr|srpo|rlcsd|ocseo)
         ;;
     *)
-        echo "Invalid method '${METHOD}' in ${CONFIG}. Allowed values: grpo, opd, opsd, opsd_ectr, sdpo, rlsd, rlsd_ectr, srpo, rlcsd" >&2
+        echo "Invalid method '${METHOD}' in ${CONFIG}. Allowed values: grpo, opd, opsd, opsd_ectr, sdpo, rlsd, rlsd_ectr, srpo, rlcsd, ocseo" >&2
         exit 1
         ;;
 esac
@@ -494,7 +495,10 @@ for key in beta jsd_token_clip teacher_mode \
            rlcsd_residual_clip_low rlcsd_residual_clip_high rlcsd_k_max \
            opsd_ectr_alpha opsd_ectr_log_w_floor opsd_ectr_cw_tau \
            rlsd_ectr_lam \
-           srpo_beta srpo_correctness_threshold; do
+           srpo_beta srpo_correctness_threshold \
+           ocseo_score ocseo_actuator ocseo_direction ocseo_direction_control ocseo_tau_mode ocseo_teacher \
+           ocseo_lambda ocseo_alpha ocseo_beta ocseo_tau ocseo_deadzone \
+           ocseo_score_chunk ocseo_score_micro_batch_size ocseo_seed; do
     val=$(Y $key "")
     [ -n "$val" ] && [ "$val" != "None" ] && ALGO="$ALGO +actor_rollout_ref.actor.policy_loss.${key}=${val}"
 done
@@ -533,6 +537,15 @@ if [ "$METHOD" = "opd" ]; then
         distillation.distillation_loss.loss_max_clamp=${DISTILL_LOSS_MAX_CLAMP}
         distillation.distillation_loss.log_prob_min_clamp=${DISTILL_LOG_PROB_MIN_CLAMP}
     )
+fi
+
+# Paired seeds: dataloader order and the ocseo random-mask RNG.
+SEED_ARGS=""
+if [ -n "$SEED" ] && [ "$SEED" != "None" ]; then
+    SEED_ARGS="data.seed=${SEED} actor_rollout_ref.actor.data_loader_seed=${SEED}"
+    if [ "$METHOD" = "ocseo" ] && [ -z "$(Y ocseo_seed "")" ]; then
+        SEED_ARGS="$SEED_ARGS +actor_rollout_ref.actor.policy_loss.ocseo_seed=${SEED}"
+    fi
 fi
 
 ROLLOUT_CORR=""
@@ -648,6 +661,7 @@ python3 -m $MAIN \
     ${MODEL_OVERRIDE} \
     ${ALGO} \
     ${ROLLOUT_CORR} \
+    ${SEED_ARGS} \
     "${DISTILL_ARGS[@]}" \
     "${HYDRA_ARGS[@]}" \
     2>&1 | tee "${TEE_ARGS[@]}" "${DIR}/train_log.txt"

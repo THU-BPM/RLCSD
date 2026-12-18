@@ -52,6 +52,7 @@ OPSD_PROMPT_DATA_SOURCES = {
     "amc23",
     "aime24",
     "aime25",
+    "math500",
     "kk_3to7",
     "kk_3to7_test",
     "kk_4to8",
